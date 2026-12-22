@@ -57,6 +57,38 @@ impl GpuBackend for MetalSidecarBackend {
     }
 }
 
+/// Apple Silicon page size (16 KiB) required by `MTLDevice.newBufferWithBytesNoCopy`.
+pub(crate) const APPLE_SILICON_PAGE_SIZE: usize = 16 * 1024;
+
+/// Rounds `size` up to the nearest Apple Silicon 16 KiB page boundary.
+#[inline]
+pub(crate) const fn align_to_page(size: usize) -> usize {
+    (size + APPLE_SILICON_PAGE_SIZE - 1) & !(APPLE_SILICON_PAGE_SIZE - 1)
+}
+
+/// Returns `true` when `ptr` and `len` satisfy `newBufferWithBytesNoCopy` page alignment.
+#[inline]
+pub(crate) fn is_page_aligned(ptr: *const u8, len: usize) -> bool {
+    let addr = ptr as usize;
+    addr != 0
+        && len > 0
+        && (addr & (APPLE_SILICON_PAGE_SIZE - 1)) == 0
+        && (len & (APPLE_SILICON_PAGE_SIZE - 1)) == 0
+}
+
+/// Returns the active GPU backend selected for this process.
+///
+/// Opt-in to `MetalSidecarBackend` on macOS via `LARP_METAL_SIDECAR=1`.
+pub(crate) fn active_backend(uma: bool) -> Box<dyn GpuBackend> {
+    if larp_core::host::on_macos()
+        && std::env::var_os("LARP_METAL_SIDECAR").is_some_and(|v| v == "1")
+    {
+        Box::new(MetalSidecarBackend)
+    } else {
+        Box::new(D3d12Backend { uma })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +104,20 @@ mod tests {
         assert!(mtl.is_unified_memory());
         assert!(mtl.supports_zero_copy_linear());
         assert!(mtl.supports_binary_archive());
+    }
+
+    #[test]
+    fn page_alignment_helpers_work() {
+        assert_eq!(align_to_page(1), APPLE_SILICON_PAGE_SIZE);
+        assert_eq!(align_to_page(APPLE_SILICON_PAGE_SIZE), APPLE_SILICON_PAGE_SIZE);
+        assert_eq!(
+            align_to_page(APPLE_SILICON_PAGE_SIZE + 1),
+            2 * APPLE_SILICON_PAGE_SIZE
+        );
+
+        let aligned_ptr = APPLE_SILICON_PAGE_SIZE as *const u8;
+        assert!(is_page_aligned(aligned_ptr, APPLE_SILICON_PAGE_SIZE));
+        assert!(!is_page_aligned(std::ptr::null(), APPLE_SILICON_PAGE_SIZE));
+        assert!(!is_page_aligned(aligned_ptr, 4096));
     }
 }
