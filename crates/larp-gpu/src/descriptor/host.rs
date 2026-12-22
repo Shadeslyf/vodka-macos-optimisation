@@ -58,9 +58,9 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
-    /// Optional owning no-COM `D3D12MA` piece handles kept alongside `kept`
-    /// when `LARP_CROSSARCH_TEXHEAP=1` is active (CrossArch only).
-    kept_pins: Option<Box<[Mutex<Option<std::sync::Arc<crate::texheap::TexPiece>>>]>>,
+    /// Optional owning no-COM handles (`TexPiece`, `ownedslab::HeapPin`, etc.)
+    /// kept alongside `kept` on CrossArch.
+    kept_pins: Option<Box<[Mutex<Option<std::sync::Arc<dyn Send + Sync>>>]>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset), packed as a bitset (1 = taken, 0 = free).
     next: Mutex<DynamicSlots>,
@@ -878,7 +878,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             kept: (0..kept_len).map(|_| Mutex::new(None)).collect(),
-            kept_pins: crate::texheap::crossarch_enabled()
+            kept_pins: (crate::texheap::crossarch_enabled() || crate::ownedslab::crossarch_enabled())
                 .then(|| (0..kept_len).map(|_| Mutex::new(None)).collect()),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
@@ -2183,8 +2183,8 @@ impl HostHeap {
         &self,
         index: u32,
         resource: Option<ID3D12Resource>,
-        pin: Option<std::sync::Arc<crate::texheap::TexPiece>>,
-    ) -> (Option<ID3D12Resource>, Option<std::sync::Arc<crate::texheap::TexPiece>>) {
+        pin: Option<std::sync::Arc<dyn Send + Sync>>,
+    ) -> (Option<ID3D12Resource>, Option<std::sync::Arc<dyn Send + Sync>>) {
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -2220,7 +2220,16 @@ impl HostHeap {
         old
     }
 
-    /// Slot `index` now views `resource`. A slot that held it already is
+    pub(crate) fn keep_pin(&self, index: u32, pin: Option<std::sync::Arc<dyn Send + Sync>>) {
+        if let Some(pins) = self.kept_pins.as_deref()
+            && let Some(slot) = pins.get(index as usize)
+        {
+            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), pin);
+            if let Some(old) = old {
+                crate::host::retire(old);
+            }
+        }
+    }
     /// left as it is: the views made at a bind are nearly all of one buffer
     /// (the fed heap's), and a reference taken and the old one
     /// retired for each is a count all recording threads write, and with a
@@ -2962,7 +2971,7 @@ impl HostHeap {
             }
             let at = self.write_cpu(index);
             // With the bytes a raw buffer view begins early by.
-            let mut event_pin: Option<std::sync::Arc<crate::texheap::TexPiece>> = None;
+            let mut event_pin: Option<std::sync::Arc<dyn Send + Sync>> = None;
             let kept = if later {
                 None
             } else if let Some(title) = super::structure_address(&view) {
@@ -2993,7 +3002,7 @@ impl HostHeap {
                 }
                 event.map(|(kept, hosted, shape)| {
                     if crate::texheap::crossarch_enabled() {
-                        event_pin = hosted.piece();
+                        event_pin = hosted.piece().map(|p| p as std::sync::Arc<dyn Send + Sync>);
                     }
                     (kept, 0, shape)
                 })

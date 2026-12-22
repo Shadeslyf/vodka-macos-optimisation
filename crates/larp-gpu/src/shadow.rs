@@ -2572,7 +2572,7 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
-            let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
+            let (buffer, placed) = crate::ownedslab::owned_buffer_pinned(size)?;
             slab = Some(placed);
             Some(buffer)
         });
@@ -2626,6 +2626,12 @@ impl Shadow {
     /// their bytes too, and the layer's readers read them there.
     pub(crate) fn owned(&self) -> bool {
         self.owned && self.uploaded.is_none() && !self.fed
+    }
+
+    /// Returns a cloneable pin keeping this copy's `ownedslab` backing heap
+    /// alive when `buffer` is cloned outside `Shadow` on CrossArch.
+    pub(crate) fn slab_pin(&self) -> Option<crate::ownedslab::HeapPin> {
+        self.slab.as_ref().and_then(crate::ownedslab::Placed::pin)
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the

@@ -58,6 +58,10 @@ struct Book {
     counts: &'static Counts,
     capacity: u64,
     published: bool,
+    /// Owns the backing `ID3D12Heap` on CrossArch (no `SetPrivateDataInterface`).
+    heap: Option<ID3D12Heap>,
+    /// Tracks slab capacity in `Pool::Copies` when COM tags are disabled.
+    _mem_guard: Option<crate::hostmem::Guard>,
 }
 
 impl Drop for Book {
@@ -69,11 +73,28 @@ impl Drop for Book {
     }
 }
 
+/// Cloneable pure-Rust pin that keeps an `ownedslab` backing `ID3D12Heap` alive
+/// without double-decrementing `Counts::live`.
+#[derive(Clone)]
+pub(crate) struct HeapPin(Arc<Book>);
+
+// SAFETY: `ID3D12Heap` is `Send + Sync` and `Book` fields are atomic/read-only.
+unsafe impl Send for HeapPin {}
+// SAFETY: as above.
+unsafe impl Sync for HeapPin {}
+
 /// Only bump placements are charged to the shadow. Reusable slots are
 /// charged to the resource, including any later descriptor and list pins.
 pub(crate) struct Placed {
     book: Option<Arc<Book>>,
     bytes: u64,
+}
+
+impl Placed {
+    /// Returns a cloneable pin for callers cloning the buffer outside `Shadow`.
+    pub(crate) fn pin(&self) -> Option<HeapPin> {
+        self.book.clone().map(HeapPin)
+    }
 }
 
 impl Drop for Placed {
@@ -195,7 +216,7 @@ fn allocate<H: Clone>(
         && (kind == Kind::Shared || allow(capacity));
     let reservation = admitted.then(|| {
         counts.reserved.fetch_add(capacity, Relaxed);
-        Book { counts, capacity, published: false }
+        Book { counts, capacity, published: false, heap: None, _mem_guard: None }
     });
     drop(locked);
     drop(gone);
@@ -370,7 +391,7 @@ impl<H: Clone> ReuseSlabs<H> {
             return None;
         }
         counts.reserved.fetch_add(capacity, Relaxed);
-        let mut book = Book { counts, capacity, published: false };
+        let mut book = Book { counts, capacity, published: false, heap: None, _mem_guard: None };
         drop(pools);
         let heap = make(capacity)?;
         let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
@@ -640,6 +661,85 @@ fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     queue_zero(&PENDING_ZEROS, &ZEROS_WAITING, needs_zero, &buffer, size);
     crate::host::note_buffer("unordered access", &buffer, size);
     Some((buffer, Placed { book: None, bytes: 0 }))
+}
+
+/// Opt-in CrossArch bump copy-slab pooling without `SetPrivateDataInterface`.
+pub(crate) fn crossarch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::hostmem::private_interfaces()
+            && std::env::var("LARP_CROSSARCH_OWNEDSLAB").as_deref() == Ok("1")
+    })
+}
+
+fn local_place_crossarch(size: u64, kind: Kind) -> Option<(ID3D12Heap, u64, Placed)> {
+    let kind = if bins_enabled() { kind } else { Kind::Legacy };
+    let gate = budget_gate_enabled();
+    let allow = |cap| growth_allowed(gate, cap, crate::cardmem::may_grow);
+    let make_pinned = |cap| make(false, cap);
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    let index = kind.bin(bytes);
+    let mut locked = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    let counts = locked.counts;
+    let bin = &mut locked.bins[index];
+    if let Some(hit) = bin.as_mut().and_then(|n| n.place(bytes)) {
+        let full = bin.take_if(|n| n.next == n.book.capacity);
+        drop(locked);
+        drop(full);
+        return Some(hit);
+    }
+    let gone = bin.take().map(|n| n.heap);
+    let live = counts.live.load(Relaxed);
+    let reserved = counts.reserved.load(Relaxed);
+    let capacity = kind.capacity(bytes, reserved.saturating_sub(live));
+    let admitted = may_grow(live, reserved, bytes, capacity) && allow(capacity);
+    let reservation = admitted.then(|| {
+        counts.reserved.fetch_add(capacity, Relaxed);
+        Book { counts, capacity, published: false, heap: None, _mem_guard: None }
+    });
+    drop(locked);
+    drop(gone);
+    let mut book = reservation?;
+    let heap = make_pinned(capacity)?;
+    let mut locked = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = &mut locked.bins[index];
+    if let Some(hit) = bin.as_mut().and_then(|n| n.place(bytes)) {
+        let full = bin.take_if(|n| n.next == n.book.capacity);
+        drop(locked);
+        drop(full);
+        return Some(hit);
+    }
+    counts.kept.fetch_add(capacity, Relaxed);
+    book.published = true;
+    book.heap = Some(heap.clone());
+    book._mem_guard = crate::hostmem::guard_bytes(
+        crate::hostmem::Pool::Copies,
+        crate::hostmem::Place::Card,
+        capacity,
+    );
+    let mut now = Now { heap, next: 0, book: Arc::new(book), last_used: 0 };
+    let placed = now.place(bytes);
+    let replaced = bin.replace(now);
+    drop(locked);
+    drop(replaced);
+    placed
+}
+
+/// Like [`owned_buffer`], using zero-COM bump-slab heaps on CrossArch when
+/// `LARP_CROSSARCH_OWNEDSLAB=1` is set.
+pub(crate) fn owned_buffer_pinned(size: u64) -> Option<(ID3D12Resource, Placed)> {
+    if crossarch_enabled() {
+        if size == 0 || size > LARGEST {
+            return None;
+        }
+        let (heap, offset, placed) = local_place_crossarch(size, Kind::Owned)?;
+        let buffer = crate::host::host()?.owned_title_buffer(size, Some((&heap, offset)))?;
+        return Some((buffer, placed));
+    }
+    owned_buffer(size)
 }
 
 pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
