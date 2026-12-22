@@ -341,8 +341,13 @@ def main(argv=None):
     # inherit WINE_THREAD_QOS or change Wine's regular launcher environment.
     overrides = {"WINE_THREAD_QOS": "1"} if args.thread_qos else {}
     if args.output != "720p":
+        scale = "1.0" if args.play and not args.benchmark and args.output == "1080p" else setup.SERIES_S_SCALES[args.output]
+        if args.play and not args.benchmark and os.environ.get("LARP_UPSCALER_SCALE"):
+            scale = os.environ["LARP_UPSCALER_SCALE"]
         overrides.update(LARP_RESOLUTION=setup.OUTPUT_SIZES[args.output],
-                         LARP_UPSCALER_SCALE=setup.SERIES_S_SCALES[args.output])
+                         LARP_UPSCALER_SCALE=scale)
+        if args.play and not args.benchmark and not args.series_x:
+            overrides["LARP_FRAME_GENERATION"] = os.environ.get("LARP_FRAME_GENERATION", "off")
     if args.series_x:
         # Use the temporal scaler as 1:1 AA. Never count interpolated frames
         # or inherit a saved FSR mode when measuring native Series X.
@@ -432,6 +437,8 @@ def main(argv=None):
                 "LARP_MACOS_RT_REUSE", "LARP_MACOS_RT_COPIES",
                 "LARP_THIN_PRIORITY", "LARP_THIN_TRACE_MS", "LARP_THIN_COMMAND_MS",
                 "LARP_MACOS_AUDIO_STEADY", "LARP_MACOS_FG_COLOR_GUARD", "LARP_METALFX_FG_GUARD",
+                "LARP_MEM_LOG", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COMPACT_TEXTURES",
+                "LARP_CROSSARCH_TEXHEAP",
             ):
                 env[key] = value
         if not args.benchmark and env.get("LARP_MACOS_NATIVE_F16") == "color":
@@ -450,7 +457,8 @@ def main(argv=None):
                         "LARP_NO_LIVE_QUADS", "LARP_MACOS_FOLIAGE", "LARP_MACOS_EC_RECORDS",
                         "VODKA_BATCH_READBACKS", "LARP_MESH_DECLARED_PRUNE",
                         "LARP_MACOS_MESH_PACK", "LARP_MACOS_MESH_DEPTH", "LARP_MACOS_SAT_MUL",
-                        "LARP_MACOS_LATE_SRV", "LARP_MACOS_WAVE_PAIR", "LARP_MACOS_MASK32", "LARP_ONE_QUEUE", "LARP_HEAP_DIRECT", "LARP_OBJECT_DIRECT"):
+                        "LARP_MACOS_LATE_SRV", "LARP_MACOS_WAVE_PAIR", "LARP_MACOS_MASK32", "LARP_ONE_QUEUE", "LARP_HEAP_DIRECT", "LARP_OBJECT_DIRECT",
+                        "LARP_MEM_LOG", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_CROSSARCH_TEXHEAP", "LARP_TEX_BLOCK_MB"):
                 if os.environ.get(key) == "1":
                     env[key] = "1"
             # Restrict runtime experiments to isolated benchmark saves.

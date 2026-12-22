@@ -24,18 +24,24 @@ fi
 export LARP_SHADER_REPLACE="${LARP_SHADER_REPLACE:-$(windows "$ROOT/target/shader-replace")}"
 
 if [ "${1:-}" = run ]; then
-    # Insert the default before any title arguments following "--".
+    # Insert defaults before any title arguments following "--".
     console=series-s
+    card_budget="${VODKA_CARD_BUDGET:-6144}"
+    stream_budget="${VODKA_STREAM_BUDGET:-3977}"
     for arg do
         case "$arg" in
-            --console|--console=*) console=; break ;;
+            --console|--console=*) console= ;;
+            --card-budget|--card-budget=*) card_budget= ;;
+            --stream-budget|--stream-budget=*) stream_budget= ;;
             --) break ;;
         esac
     done
-    if [ -n "$console" ]; then
-        shift
-        set -- run --console "$console" "$@"
-    fi
+    shift
+    set -- run \
+        ${console:+--console "$console"} \
+        ${card_budget:+--card-budget "$card_budget"} \
+        ${stream_budget:+--stream-budget "$stream_budget"} \
+        "$@"
 fi
 # Only this launcher may request a binary stdin stream. A normal launch
 # must not block on stdin inherited from Terminal or an unrelated pipeline.
@@ -89,7 +95,7 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     esac
     # A frozen relay can be followed by a title exception at 20 s.
     # Leave room for the bounded suspend callbacks before that point.
-    export LARP_CARD_WAIT_BOUND_S="${LARP_CARD_WAIT_BOUND_S:-15}"
+    export LARP_CARD_WAIT_BOUND_S="${LARP_CARD_WAIT_BOUND_S:-30}"
     echo "VODKA requested D3DM_MTL4=$D3DM_MTL4, GPU wait bound ${LARP_CARD_WAIT_BOUND_S}s" >&2
     # These settings loaded both save profiles after repeated streaming
     # crashes. Keep them independently overridable for controlled tests.
@@ -106,6 +112,11 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     # and bound indirect lighting arguments on the GPU before dispatch.
     export LARP_DROP_UNBUILT_RT="${LARP_DROP_UNBUILT_RT:-1}"
     export LARP_GUARD_RT_DISPATCH="${LARP_GUARD_RT_DISPATCH:-1}"
+    export LARP_ARENA_KEEP="${LARP_ARENA_KEEP:-64}"
+    export LARP_KEPT_MIPS_MB="${LARP_KEPT_MIPS_MB:-128}"
+    export LARP_ALLOCATOR_RESETS="${LARP_ALLOCATOR_RESETS:-180}"
+    export LARP_TEXTURE_DETAIL="${LARP_TEXTURE_DETAIL:-0}"
+    export LARP_ANISOTROPY="${LARP_ANISOTROPY:-16}"
     export LARP_RESOLUTION="${LARP_RESOLUTION:-1920x1080}"
     export LARP_DISPLAY_MODE="${LARP_DISPLAY_MODE:-windowed}"
     export LARP_FRAME_RATE="${LARP_FRAME_RATE:-30}"
@@ -114,7 +125,7 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
         export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
         export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-0.66666667}"
         export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
+        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-off}"
         # Fuse the scene copy and HUD blend on eligible 2x SDR frames.
         # The presenter falls back if the format, layout or pipeline differs.
         # Sample the 4K HUD once for both pictures. The presenter keeps
