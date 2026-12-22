@@ -206,6 +206,7 @@ if [ "${1:-}" = --play ]; then
         export LARP_CROSSARCH_TEXHEAP="${LARP_CROSSARCH_TEXHEAP:-1}"
         export LARP_TEX_BLOCK_MB="${LARP_TEX_BLOCK_MB:-16}"
         export LARP_CROSSARCH_OWNEDSLAB="${LARP_CROSSARCH_OWNEDSLAB:-1}"
+        export LARP_COPY_SLAB_BUDGET="${LARP_COPY_SLAB_BUDGET:-1}"
         exec /usr/bin/python3 -B tools/macos/play.py "$@"
     fi
 fi
