@@ -89,6 +89,56 @@ pub(crate) fn active_backend(uma: bool) -> Box<dyn GpuBackend> {
     }
 }
 
+/// Lightweight loopback TCP client for `tools/macos/metal-sidecar/larp-metal-server`.
+pub(crate) struct SidecarClient {
+    stream: std::net::TcpStream,
+}
+
+impl SidecarClient {
+    /// Connects to `127.0.0.1:<LARP_METAL_PORT>` (default `19847`) with a 100 ms timeout.
+    pub(crate) fn connect() -> std::io::Result<Self> {
+        let port: u16 = std::env::var("LARP_METAL_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(19847);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let stream = std::net::TcpStream::connect_timeout(
+            &addr,
+            std::time::Duration::from_millis(100),
+        )?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+        Ok(Self { stream })
+    }
+
+    pub(crate) fn request(&mut self, cmd: &str) -> std::io::Result<String> {
+        use std::io::{BufRead, BufReader, Write};
+        self.stream.write_all(cmd.as_bytes())?;
+        self.stream.write_all(b"\n")?;
+        self.stream.flush()?;
+        let mut reader = BufReader::new(&self.stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        Ok(line.trim_end().to_string())
+    }
+
+    pub(crate) fn ping(&mut self) -> std::io::Result<bool> {
+        Ok(self.request("PING")? == "PONG")
+    }
+
+    pub(crate) fn query_info(&mut self) -> std::io::Result<String> {
+        self.request("INFO")
+    }
+
+    pub(crate) fn archive_open(&mut self, path: &str) -> std::io::Result<bool> {
+        Ok(self.request(&format!("ARCHIVE_OPEN {path}"))? == "OK")
+    }
+
+    pub(crate) fn archive_save(&mut self) -> std::io::Result<bool> {
+        Ok(self.request("ARCHIVE_SAVE")? == "OK")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

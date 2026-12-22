@@ -12,5 +12,7 @@ mkdir -p "$OUT"
 
 /usr/bin/clang -arch arm64 -O2 "$SRC/test_sidecar.c" "$OUT/liblarp_metal.dylib" \
     -Wl,-rpath,"$OUT" -o "$OUT/test_sidecar"
+/usr/bin/clang -arch arm64 -O2 "$SRC/larp_metal_server.c" "$OUT/liblarp_metal.dylib" \
+    -Wl,-rpath,"$OUT" -o "$OUT/larp-metal-server"
 "$OUT/test_sidecar"
-echo "Built and verified $OUT/liblarp_metal.dylib"
+echo "Built and verified $OUT/liblarp_metal.dylib and $OUT/larp-metal-server"
