@@ -438,7 +438,7 @@ def main(argv=None):
                 "LARP_THIN_PRIORITY", "LARP_THIN_TRACE_MS", "LARP_THIN_COMMAND_MS",
                 "LARP_MACOS_AUDIO_STEADY", "LARP_MACOS_FG_COLOR_GUARD", "LARP_METALFX_FG_GUARD",
                 "LARP_MEM_LOG", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COMPACT_TEXTURES",
-                "LARP_CROSSARCH_TEXHEAP", "LARP_CROSSARCH_OWNEDSLAB",
+                "LARP_CROSSARCH_TEXHEAP", "LARP_CROSSARCH_OWNEDSLAB", "LARP_CROSSARCH_HEAPS",
             ):
                 env[key] = value
         if not args.benchmark and env.get("LARP_MACOS_NATIVE_F16") == "color":
@@ -458,7 +458,7 @@ def main(argv=None):
                         "VODKA_BATCH_READBACKS", "LARP_MESH_DECLARED_PRUNE",
                         "LARP_MACOS_MESH_PACK", "LARP_MACOS_MESH_DEPTH", "LARP_MACOS_SAT_MUL",
                         "LARP_MACOS_LATE_SRV", "LARP_MACOS_WAVE_PAIR", "LARP_MACOS_MASK32", "LARP_ONE_QUEUE", "LARP_HEAP_DIRECT", "LARP_OBJECT_DIRECT",
-                        "LARP_MEM_LOG", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_CROSSARCH_TEXHEAP", "LARP_TEX_BLOCK_MB", "LARP_CROSSARCH_OWNEDSLAB"):
+                        "LARP_MEM_LOG", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_CROSSARCH_TEXHEAP", "LARP_TEX_BLOCK_MB", "LARP_CROSSARCH_OWNEDSLAB", "LARP_CROSSARCH_HEAPS"):
                 if os.environ.get(key) == "1":
                     env[key] = "1"
             # Restrict runtime experiments to isolated benchmark saves.

@@ -1193,6 +1193,75 @@ fn slab_kind(size: u64, own: bool, enabled: bool) -> Option<Kind> {
     }
 }
 
+/// Pure-Rust owning token for a placed `heaps` buffer piece on CrossArch
+/// (`LARP_CROSSARCH_HEAPS=1`), returning the piece to its heap on `Drop`
+/// without any COM `SetPrivateDataInterface` callback.
+pub(crate) struct PiecePin {
+    pool: crate::hostmem::Pool,
+    kind: Kind,
+    heap: usize,
+    at: u64,
+    len: u64,
+}
+
+impl Drop for PiecePin {
+    fn drop(&mut self) {
+        give(self.kind, self.heap, self.at, self.len);
+        crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
+    }
+}
+
+/// Opt-in CrossArch `heaps` pooling without `SetPrivateDataInterface`.
+pub(crate) fn crossarch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::hostmem::private_interfaces()
+            && std::env::var("LARP_CROSSARCH_HEAPS").as_deref() == Ok("1")
+    })
+}
+
+/// Like [`buffer`], returning an owning [`PiecePin`] on CrossArch when
+/// `LARP_CROSSARCH_HEAPS=1` is active (never attaches `SetPrivateDataInterface`).
+#[track_caller]
+pub(crate) fn buffer_pinned(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<(ID3D12Resource, Option<PiecePin>)> {
+    if !crossarch_enabled() {
+        return buffer(device, kind, pool, size, state, flags).map(|b| (b, None));
+    }
+    let len = size.max(1).next_multiple_of(STEP);
+    if len > MOST {
+        return None;
+    }
+    let (heap, number, at) = take(device, kind, len)?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a heap of ours and a piece of it nothing else lies in.
+    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let Some(buffer) = placed.as_ref().ok().and(made) else {
+        give(kind, number, at, len);
+        return None;
+    };
+    crate::hostmem::piece(pool, kind.place(), len);
+    COUNT[0].fetch_add(1, Ordering::Relaxed);
+    Some((buffer, Some(PiecePin { pool, kind, heap: number, at, len })))
+}
+
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).

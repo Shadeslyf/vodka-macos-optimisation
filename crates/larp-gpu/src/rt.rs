@@ -640,12 +640,19 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
 fn buffer_in(
     size: u64, state: D3D12_RESOURCE_STATES, what: &'static str, kind: crate::heaps::Kind,
 ) -> Option<ID3D12Resource> {
+    buffer_in_pinned(size, state, what, kind).map(|(b, _)| b)
+}
+
+#[track_caller]
+fn buffer_in_pinned(
+    size: u64, state: D3D12_RESOURCE_STATES, what: &'static str, kind: crate::heaps::Kind,
+) -> Option<(ID3D12Resource, Option<crate::heaps::PiecePin>)> {
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
     if (state != D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE || !own_buffers())
-        && let Some(made) = crate::heaps::buffer(
+        && let Some((made, pin)) = crate::heaps::buffer_pinned(
             &host.device,
             kind,
             crate::hostmem::Pool::RayTracing,
@@ -655,9 +662,9 @@ fn buffer_in(
         )
     {
         crate::host::note_buffer(what, &made, size);
-        return Some(made);
+        return Some((made, pin));
     }
-    committed(size, state, what)
+    committed(size, state, what).map(|b| (b, None))
 }
 
 #[track_caller]
@@ -2494,6 +2501,8 @@ const SLAB_OWN: u64 = SLAB / 2;
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
     resource: ID3D12Resource,
+    /// Keeps the `heaps` piece alive on CrossArch (`LARP_CROSSARCH_HEAPS=1`).
+    _pin: Option<crate::heaps::PiecePin>,
     gpu: u64,
     len: u64,
     free: Runs,
@@ -2553,8 +2562,11 @@ impl Lease {
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64, title: bool) -> Option<Lease> {
         Self::take_with(size, title, |whole, own| {
-            let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", Backing::Slab { own })?;
+            let (resource, _, pin) = structure_buffer(whole, "ray tracing prebuilt structures", Backing::Slab { own })?;
             crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
+            if let Some(pin) = pin {
+                crate::host::retire(pin);
+            }
             Some(resource)
         })
     }
@@ -2580,7 +2592,7 @@ impl Lease {
                 let at = free.take(len)?;
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, own, used: 0 });
+                s.by_id.insert(id, Slab { resource, _pin: None, gpu, len: whole, free, own, used: 0 });
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
                 (id, at)
             }
@@ -2718,6 +2730,8 @@ pub(crate) fn memory() -> RtMemory {
 /// reserved buffer cannot be made the block is made whole.
 struct Block {
     resource: ID3D12Resource,
+    /// Keeps the `heaps` piece alive on CrossArch (`LARP_CROSSARCH_HEAPS=1`).
+    _pin: Option<crate::heaps::PiecePin>,
     /// The reserved buffer it is; `None` for a block made whole.
     sparse: Option<Arc<Sparse>>,
     /// The size the title asked for.
@@ -2768,7 +2782,7 @@ enum Backing {
 /// [`BLOCK_CHUNK`]; its card range is its whole size, and one set aside costs no memory) where
 /// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
 /// met the range.
-fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
+fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(ID3D12Resource, Option<Arc<Sparse>>, Option<crate::heaps::PiecePin>)> {
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
     loop {
@@ -2779,7 +2793,7 @@ fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(
         let made = match sparse {
             Some(s) => {
                 crate::host::note_buffer(what, s.resource(), size);
-                (s.resource().clone(), Some(s))
+                (s.resource().clone(), Some(s), None)
             }
             None => {
                 let kind = match backing {
@@ -2789,11 +2803,11 @@ fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(
                     }
                     Backing::Slab { own } => crate::heaps::rt_slab_kind(size, own),
                 };
-                let resource = match kind {
-                    Some(kind) => buffer_in(size, STATE, what, kind)?,
-                    None => committed(size, STATE, what)?,
+                let (resource, pin) = match kind {
+                    Some(kind) => buffer_in_pinned(size, STATE, what, kind)?,
+                    None => (committed(size, STATE, what)?, None),
                 };
-                (resource, None)
+                (resource, None, pin)
             }
         };
         // SAFETY: a live buffer.
@@ -2824,7 +2838,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     if ready().is_none() {
         return title(size);
     }
-    let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", Backing::Block) else {
+    let Some((resource, sparse, pin)) = structure_buffer(size, "ray tracing structure memory", Backing::Block) else {
         C[C_BLOCKS_TITLE].fetch_add(1, Ordering::Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -2844,7 +2858,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     // SAFETY: a live buffer.
     let (gpu, width) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
     let whole = sparse.is_none().then(|| CountedBytes::new(&WHOLE_BLOCKS, width));
-    blocks().by_gpu.insert(gpu, Block { resource, sparse, len: size, width, arena: false, whole });
+    blocks().by_gpu.insert(gpu, Block { resource, _pin: pin, sparse, len: size, width, arena: false, whole });
     C[C_BLOCKS_MADE].fetch_add(1, Ordering::Relaxed);
     tracing::trace!(at = format_args!("{gpu:#x}"), size, "host ray tracing: a block of the title's structure memory made");
     gpu
