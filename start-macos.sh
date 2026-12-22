@@ -200,6 +200,12 @@ if [ "${1:-}" = --play ]; then
             set -- "$@" --draw-history "$history"
         fi
         shift  # Drop --compare-runtime. Play owns setup and the launch lock.
+        export LARP_ONE_QUEUE="${LARP_ONE_QUEUE:-1}"
+        export LARP_MACOS_BARRIER_LOOKAHEAD="${LARP_MACOS_BARRIER_LOOKAHEAD:-1}"
+        export LARP_MACOS_RT_REUSE="${LARP_MACOS_RT_REUSE:-1}"
+        export LARP_CROSSARCH_TEXHEAP="${LARP_CROSSARCH_TEXHEAP:-1}"
+        export LARP_TEX_BLOCK_MB="${LARP_TEX_BLOCK_MB:-16}"
+        export LARP_CROSSARCH_OWNEDSLAB="${LARP_CROSSARCH_OWNEDSLAB:-1}"
         exec /usr/bin/python3 -B tools/macos/play.py "$@"
     fi
 fi
