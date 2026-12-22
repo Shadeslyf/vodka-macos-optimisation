@@ -17,6 +17,8 @@
 
 mod submitzones;
 mod submitahead;
+#[allow(dead_code)]
+mod metal_backend;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
