@@ -1193,6 +1193,10 @@ pub(crate) struct HostTexture {
     shape: [u32; 3],
     /// The bytes the host gives it.
     bytes: u64,
+    /// Pure-Rust per-pool accounting guard for CrossArch (when COM private-data
+    /// callbacks are disabled). `None` on runtimes with `private_interfaces()`.
+    #[allow(dead_code)]
+    mem_guard: Option<crate::hostmem::Guard>,
     /// The host texture's resource flags, as made (a description never
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
@@ -2048,6 +2052,11 @@ impl HostTexture {
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
+            mem_guard: crate::hostmem::guard_bytes(
+                crate::hostmem::Pool::Textures,
+                crate::hostmem::Place::Card,
+                bytes,
+            ),
             flags: desc.Flags.0 as u32,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
@@ -2075,7 +2084,14 @@ impl HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let mut own = HostTexture::own(texture, rest);
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
+        let streamed_bytes = own.bytes;
         own.bytes = 0;
+        own.mem_guard = None;
+        own.mem_guard = crate::hostmem::guard_bytes(
+            crate::hostmem::Pool::Streamed,
+            crate::hostmem::Place::Card,
+            streamed_bytes,
+        );
         own
     }
 
@@ -2434,7 +2450,8 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let (texture, bytes) = crate::texheap::texture(host, &plain, state)?;
+        let (texture, bytes, _piece) = crate::texheap::texture_with_piece(host, &plain, state)?;
+        debug_assert!(_piece.is_none(), "use placed_host_texture_pinned for CrossArch texheap");
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         if let Some(out) = placed_bytes {
@@ -3279,11 +3296,33 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 /// A host texture for a texture the title placed in memory, with the
 /// resource description `desc` (words), made in the copy destination state.
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+    let (t, b, _) = placed_host_texture_pinned(desc)?;
+    Some((t, b))
+}
+
+/// Like [`placed_host_texture`], returning an owning [`crate::texheap::TexPiece`]
+/// when `LARP_CROSSARCH_TEXHEAP=1` allocates from `D3D12MA` without COM callbacks.
+pub(crate) fn placed_host_texture_pinned(
+    desc: &[u32; 14],
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64, Option<crate::texheap::TexPiece>)> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES};
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
+    if d.dimension == BUFFER {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let hd = host_desc(&d);
+    // SAFETY: same layout conversion as `host_texture`.
+    let plain = unsafe { std::ptr::from_ref(&hd).cast::<D3D12_RESOURCE_DESC>().read() };
+    let state = D3D12_RESOURCE_STATES(crate::host::legal_for(hd.flags, crate::host::texture_state(COPY_DEST)) as i32);
+    let (texture, bytes, piece) = crate::texheap::texture_with_piece(host, &plain, state)?;
+    crate::host::name(&texture, || {
+        format!("texture {}x{} f{} flags {:#x}", hd.width, hd.height, hd.format, hd.flags)
+    });
+    crate::host::note_texture("placed texture", &texture);
+    Some((texture, bytes, piece))
 }
 
 /// Textures the title placed in its own memory and views without a

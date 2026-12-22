@@ -199,6 +199,48 @@ fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Pure-Rust per-pool accounting token for runtimes where COM
+/// `SetPrivateDataInterface` callbacks are disabled (CrossArch).
+/// When `private_interfaces()` is enabled, [`guard_bytes`] returns `None`
+/// so resources are never double-counted.
+pub(crate) struct Guard {
+    pool: Pool,
+    place: Place,
+    bytes: u64,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        sub(self.pool as usize, self.place as usize, self.bytes);
+    }
+}
+
+/// Tracks `bytes` at `place` in `pool` until the returned [`Guard`] drops,
+/// without attaching any COM private-data callback.
+pub(crate) fn guard_bytes(pool: Pool, place: Place, bytes: u64) -> Option<Guard> {
+    if private_interfaces() || bytes == 0 {
+        return None;
+    }
+    add(pool, place, bytes);
+    Some(Guard { pool, place, bytes })
+}
+
+/// Accounts `bytes` added to an owner that already tracks exact add/drop
+/// symmetry in Rust (such as `texevents::Hosted`). No-op when COM
+/// `private_interfaces()` are enabled.
+pub(crate) fn track_raw(pool: Pool, place: Place, bytes: u64) {
+    if !private_interfaces() && bytes != 0 {
+        add(pool, place, bytes);
+    }
+}
+
+/// Releases `bytes` previously accounted by [`track_raw`].
+pub(crate) fn untrack_raw(pool: Pool, place: Place, bytes: u64) {
+    if !private_interfaces() && bytes != 0 {
+        sub(pool as usize, place as usize, bytes);
+    }
+}
+
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
@@ -511,5 +553,27 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn guard_tracks_pool_bytes_without_private_interfaces() {
+        let before = BYTES[Pool::Copies as usize][Place::Card as usize].load(Ordering::Relaxed);
+        let g = Guard { pool: Pool::Copies, place: Place::Card, bytes: 4 << 20 };
+        add(g.pool, g.place, g.bytes);
+        let during = BYTES[Pool::Copies as usize][Place::Card as usize].load(Ordering::Relaxed);
+        assert_eq!(during, before + (4 << 20));
+        drop(g);
+        let after = BYTES[Pool::Copies as usize][Place::Card as usize].load(Ordering::Relaxed);
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn guard_bytes_ignores_zero() {
+        assert!(guard_bytes(Pool::Textures, Place::Card, 0).is_none());
     }
 }

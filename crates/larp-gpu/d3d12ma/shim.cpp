@@ -345,14 +345,22 @@ static bool on_4k(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC* desc,
 }
 
 // A texture of `desc` in `state` placed at `piece`, which it holds from then on; the piece is given
-// back where it cannot be made. (LarpCity PR #5691.)
+// back where it cannot be made. When `out_piece` is non-null (CrossArch), no COM private data is
+// attached and the caller receives the owning Piece reference to release from a Rust thread.
 static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_DESC* desc,
-                       D3D12_RESOURCE_STATES state, ID3D12Resource** texture) {
+                       D3D12_RESOURCE_STATES state, ID3D12Resource** texture, void** out_piece = nullptr) {
     (void)heaps;
     *texture = nullptr;
+    if (out_piece) *out_piece = nullptr;
     HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
                                               IID_PPV_ARGS(texture));
-    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    if (SUCCEEDED(hr)) {
+        if (out_piece) {
+            *out_piece = piece;
+            return hr;
+        }
+        hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    }
     // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
     if (FAILED(hr) && *texture) {
@@ -367,7 +375,7 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
 // `larp_d3d12ma_texture`'s, without the 4.
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     ID3D12Resource** texture, UINT32* how, void** out_piece = nullptr) {
     *texture = nullptr;
     *how = 0;
     const bool target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
@@ -399,7 +407,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     if (FAILED(hr)) return hr;
     Piece* piece = piece_for(heaps, allocation, pool);
     if (!piece) return E_OUTOFMEMORY;
-    return made_at(heaps, device, piece, desc, state, texture);
+    return made_at(heaps, device, piece, desc, state, texture, out_piece);
 }
 
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
@@ -410,14 +418,14 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // device said it places on 4 KiB and then does not is placed at the default alignment.
 static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                               D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                              UINT64* bytes, UINT32* how, UINT64* saved) {
+                              UINT64* bytes, UINT32* how, UINT64* saved, void** out_piece = nullptr) {
     D3D12_RESOURCE_DESC desc = *asked;
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(heaps, device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how, out_piece))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
@@ -425,7 +433,7 @@ static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RE
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    return place(heaps, device, &desc, &whole, false, state, grow, texture, how, out_piece);
 }
 
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
@@ -436,6 +444,29 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *saved = 0;
     *bytes = 0;
     return guarded([&] { return texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved); });
+}
+
+extern "C" HRESULT larp_d3d12ma_texture_no_tag(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                                                  D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
+                                                  UINT64* bytes, UINT32* how, UINT64* saved, void** out_piece) {
+    *texture = nullptr;
+    *how = 0;
+    *saved = 0;
+    *bytes = 0;
+    if (out_piece) *out_piece = nullptr;
+    return guarded([&] {
+        return texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved, out_piece);
+    });
+}
+
+extern "C" void larp_d3d12ma_piece_release(void* raw) noexcept {
+    if (raw) static_cast<Piece*>(raw)->Release();
+}
+
+extern "C" UINT64 larp_d3d12ma_piece_heap(void* raw) noexcept {
+    if (!raw) return 0;
+    Piece* piece = static_cast<Piece*>(raw);
+    return piece->pool >= 0 ? reinterpret_cast<UINT64>(piece->heap) : 0;
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
@@ -576,12 +607,20 @@ static_assert(!fuller(10, 10) && !fuller(0, 10) && fuller(11, 10));
 // the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there is no such
 // place, or `old` was not placed in a pool's heap. (LarpCity PR #5691.)
 static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, D3D12_RESOURCE_STATES state,
-                       ID3D12Resource** texture, UINT64* bytes, Refusal& refusal) {
-    Piece* from = piece_of(old);
-    if (!from) return E_FAIL;
-    const int pool = from->pool;
-    ID3D12Heap* const old_heap = from->heap;
-    from->Release();
+                       ID3D12Resource** texture, UINT64* bytes, Refusal& refusal,
+                       Piece* src_piece = nullptr, void** out_piece = nullptr) {
+    int pool = -1;
+    ID3D12Heap* old_heap = nullptr;
+    if (src_piece) {
+        pool = src_piece->pool;
+        old_heap = src_piece->heap;
+    } else {
+        Piece* from = piece_of(old);
+        if (!from) return E_FAIL;
+        pool = from->pool;
+        old_heap = from->heap;
+        from->Release();
+    }
     if (pool < 0 || pool == 1) return E_FAIL;
 #if defined(_MSC_VER) || !defined(_WIN32)
     const D3D12_RESOURCE_DESC desc = old->GetDesc();
@@ -627,7 +666,7 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
         *bytes = 0;
         return E_OUTOFMEMORY;
     }
-    return made_at(heaps, device, piece, &desc, state, texture);
+    return made_at(heaps, device, piece, &desc, state, texture, out_piece);
 }
 
 extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
@@ -636,6 +675,22 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
     *bytes = 0;
     Refusal refusal = Refusal::Other;
     HRESULT hr = guarded([&] { return relocate(heaps, device, old, state, texture, bytes, refusal); });
+    last_refusal = refusal;
+    if (FAILED(hr)) *bytes = 0;
+    return hr;
+}
+
+extern "C" HRESULT larp_d3d12ma_relocate_no_tag(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
+                                                void* src_piece, D3D12_RESOURCE_STATES state,
+                                                ID3D12Resource** texture, UINT64* bytes, void** out_piece) {
+    *texture = nullptr;
+    *bytes = 0;
+    if (out_piece) *out_piece = nullptr;
+    Refusal refusal = Refusal::Other;
+    HRESULT hr = guarded([&] {
+        return relocate(heaps, device, old, state, texture, bytes, refusal,
+                        static_cast<Piece*>(src_piece), out_piece);
+    });
     last_refusal = refusal;
     if (FAILED(hr)) *bytes = 0;
     return hr;

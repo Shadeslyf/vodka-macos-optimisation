@@ -181,6 +181,10 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Pure-Rust per-pool accounting guard for CrossArch (when COM private-data
+    /// callbacks are disabled). `None` on runtimes with `private_interfaces()`.
+    #[allow(dead_code)]
+    mem_guard: Option<crate::hostmem::Guard>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -1890,6 +1894,12 @@ pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// their buffers' bytes in the card's memory, and how many are windows
 /// outside buffers.
 static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Owned copies eligible for `ownedslab` (`<= 1 MiB`): count and bytes.
+static OWNED_SMALL_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn owned_small_live() -> [u64; 2] {
+    [OWNED_SMALL_LIVE[0].load(Ordering::Relaxed), OWNED_SMALL_LIVE[1].load(Ordering::Relaxed)]
+}
 
 /// For the reservations' lines: [`OWNED_LIVE`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1962,7 +1972,12 @@ impl Drop for Shadow {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            let rounded = self.len.next_multiple_of(1 << 16);
+            OWNED_LIVE[1].fetch_sub(rounded, Ordering::Relaxed);
+            if !self.fed && self.uploaded.is_none() && rounded <= (1 << 20) {
+                OWNED_SMALL_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+                OWNED_SMALL_LIVE[1].fetch_sub(rounded, Ordering::Relaxed);
+            }
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
@@ -2497,6 +2512,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            mem_guard: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2572,9 +2588,20 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        if shadow.slab.is_none() {
+            shadow.mem_guard = crate::hostmem::guard_bytes(
+                crate::hostmem::Pool::Copies,
+                crate::hostmem::Place::Card,
+                size,
+            );
+        }
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        if size <= (1 << 20) {
+            OWNED_SMALL_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            OWNED_SMALL_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        }
         if window {
             OWNED_LIVE[2].fetch_add(1, Ordering::Relaxed);
         }
@@ -2633,6 +2660,11 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.mem_guard = crate::hostmem::guard_bytes(
+            crate::hostmem::Pool::FedHeap,
+            crate::hostmem::Place::Card,
+            size,
+        );
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
     }
@@ -2785,6 +2817,13 @@ impl Shadow {
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
         shadow.slab = slab;
+        if shadow.slab.is_none() {
+            shadow.mem_guard = crate::hostmem::guard_bytes(
+                crate::hostmem::Pool::Copies,
+                crate::hostmem::Place::Card,
+                size,
+            );
+        }
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)

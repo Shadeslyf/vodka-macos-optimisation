@@ -55,6 +55,20 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_texture_no_tag(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        grow: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+        piece: *mut *mut c_void,
+    ) -> HRESULT;
+    fn larp_d3d12ma_piece_release(piece: *mut c_void);
+    fn larp_d3d12ma_piece_heap(piece: *mut c_void) -> u64;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     // LarpCity PR #5691: heap compaction.
@@ -67,6 +81,16 @@ unsafe extern "C" {
         state: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
+    ) -> HRESULT;
+    fn larp_d3d12ma_relocate_no_tag(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        old: *mut c_void,
+        src_piece: *mut c_void,
+        state: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        out_piece: *mut *mut c_void,
     ) -> HRESULT;
     #[cfg(test)]
     fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
@@ -174,6 +198,105 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             }
         })
         .as_ref()
+}
+
+/// Owning Rust handle for a `D3D12MA` `Piece` on CrossArch (no COM
+/// `SetPrivateDataInterface` callback attached). Always released from a Rust
+/// thread after the GPU fence and all descriptor holds have dropped.
+pub(crate) struct TexPiece(std::ptr::NonNull<c_void>);
+
+// SAFETY: `Piece::Release` uses atomic refcounting and `Heaps::lock` internally.
+unsafe impl Send for TexPiece {}
+// SAFETY: as above.
+unsafe impl Sync for TexPiece {}
+
+impl TexPiece {
+    pub(crate) fn heap(&self) -> u64 {
+        // SAFETY: `self.0` is a live `Piece*` owned by this handle.
+        unsafe { larp_d3d12ma_piece_heap(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for TexPiece {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is uniquely owned by this handle's final drop.
+        unsafe { larp_d3d12ma_piece_release(self.0.as_ptr()) };
+    }
+}
+
+/// Opt-in CrossArch `D3D12MA` texture pooling without COM release callbacks.
+pub(crate) fn crossarch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::hostmem::private_interfaces()
+            && std::env::var("LARP_CROSSARCH_TEXHEAP").as_deref() == Ok("1")
+    })
+}
+
+/// Like [`texture`], returning an owning [`TexPiece`] on CrossArch when
+/// `LARP_CROSSARCH_TEXHEAP=1` is active (never attaches `SetPrivateDataInterface`).
+#[track_caller]
+pub(crate) fn texture_with_piece(
+    host: &crate::host::Host,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, u64, Option<TexPiece>)> {
+    if !crossarch_enabled() {
+        return texture(host, desc, state).map(|(t, b)| (t, b, None));
+    }
+    let allocator = allocator(host)?;
+    let mut texture = std::ptr::null_mut();
+    let mut piece = std::ptr::null_mut();
+    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let grow = crate::cardmem::may_grow(allocator.block);
+    // SAFETY: allocator and device are live; `out_piece` receives the sole
+    // owning `Piece*` reference with no COM private-data callback attached.
+    let made = unsafe {
+        larp_d3d12ma_texture_no_tag(
+            allocator.raw,
+            host.device.as_raw(),
+            desc,
+            state.0,
+            grow.into(),
+            &mut texture,
+            &mut bytes,
+            &mut how,
+            &mut saved,
+            &mut piece,
+        )
+    };
+    if made.is_err() || texture.is_null() || piece.is_null() {
+        if !piece.is_null() {
+            // SAFETY: unowned on error fallback.
+            unsafe { larp_d3d12ma_piece_release(piece) };
+        }
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::error!(
+                error = %windows::core::Error::from(made),
+                bytes,
+                "placed textures (CrossArch): a host texture could not be placed in a heap: falling back to committed (said once)"
+            );
+        });
+        return committed(&host.device, desc, state).map(|(t, b)| (t, b, None));
+    }
+    match how & 3 {
+        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+        _ => {}
+    }
+    crate::cardmem::add(crate::cardmem::PLACED, 1);
+    if how & 4 != 0 {
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+    }
+    crate::made::at("texture placed in a heap (no-COM)", bytes);
+    // SAFETY: references transferred from `larp_d3d12ma_texture_no_tag`.
+    Some((
+        unsafe { ID3D12Resource::from_raw(texture) },
+        bytes,
+        Some(TexPiece(std::ptr::NonNull::new(piece).expect("non-null piece"))),
+    ))
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -296,7 +419,53 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     Some((heaps, free))
 }
 
-/// A texture like `old` (its description, in the copy-destination state),
+/// Like [`relocate`], using `src_piece` and returning an owning [`TexPiece`]
+/// without COM private data when `LARP_CROSSARCH_TEXHEAP=1` is active.
+pub(crate) fn relocate_pinned(
+    host: &crate::host::Host,
+    old: &ID3D12Resource,
+    src_piece: Option<&TexPiece>,
+) -> Option<(ID3D12Resource, u64, Option<TexPiece>)> {
+    if !crossarch_enabled() {
+        return relocate(host, old).map(|(t, b)| (t, b, None));
+    }
+    let src_ptr = src_piece.map(|p| p.0.as_ptr()).unwrap_or(std::ptr::null_mut());
+    if src_ptr.is_null() {
+        return None;
+    }
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut texture = std::ptr::null_mut();
+    let mut piece = std::ptr::null_mut();
+    let mut bytes = 0u64;
+    // SAFETY: allocator, device, `old`, and `src_ptr` are live for this synchronous call.
+    let made = unsafe {
+        larp_d3d12ma_relocate_no_tag(
+            allocator.raw,
+            host.device.as_raw(),
+            old.as_raw(),
+            src_ptr,
+            D3D12_RESOURCE_STATE_COPY_DEST.0,
+            &mut texture,
+            &mut bytes,
+            &mut piece,
+        )
+    };
+    if made.is_err() || texture.is_null() || piece.is_null() {
+        if !piece.is_null() {
+            // SAFETY: unowned on error.
+            unsafe { larp_d3d12ma_piece_release(piece) };
+        }
+        return None;
+    }
+    crate::made::at("texture moved to a fuller heap (no-COM)", bytes);
+    // SAFETY: references transferred from `larp_d3d12ma_relocate_no_tag`.
+    Some((
+        unsafe { ID3D12Resource::from_raw(texture) },
+        bytes,
+        Some(TexPiece(std::ptr::NonNull::new(piece).expect("non-null piece"))),
+    ))
+}
 /// placed in the free space of a heap that holds more than `old`'s heap: no
 /// heap is made for it. `None` where there is no such room, or `old` was not
 /// placed in a pool's heap. `old` is left as it is: the caller copies it into

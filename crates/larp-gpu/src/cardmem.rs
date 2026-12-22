@@ -565,6 +565,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
     let (slab_live, slab_kept) = crate::ownedslab::stats();
+    let [owned_small_count, owned_small_bytes] = crate::shadow::owned_small_live();
     let rt = crate::rt::memory();
     #[cfg(windows)]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
@@ -604,6 +605,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         copies_mapped_win_mb = mb(crate::shadow::MAPPED[0].load(Relaxed)),
         copies_slab_live_mb = mb(slab_live),
         copies_slab_kept_mb = mb(slab_kept),
+        owned_small_count,
+        owned_small_mb = mb(owned_small_bytes),
         rt_slabs = mb(rt.slabs),
         rt_leased = mb(rt.leased),
         rt_slab_count = rt.slab_count,

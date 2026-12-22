@@ -430,9 +430,9 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture, its bytes on the card, and its optional no-COM `D3D12MA`
+    /// piece handle on CrossArch (`LARP_CROSSARCH_TEXHEAP=1`).
+    made: OnceLock<Option<(ID3D12Resource, u64, Option<Arc<crate::texheap::TexPiece>>)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -461,7 +461,7 @@ pub(crate) struct Hosted {
     /// `made` takes it: locked while it is made, so a drain that asks for
     /// the texture meanwhile waits for that making, not makes another
     /// ([`Hosted::make_early`], [`Hosted::texture`]).
-    early: Early<(ID3D12Resource, u64)>,
+    early: Early<(ID3D12Resource, u64, Option<Arc<crate::texheap::TexPiece>>)>,
     /// Where making it early stands, for [`UNDRAINED`].
     early_state: EarlyTrack,
     /// The state each drain leaves it in, where every slot showing it reads
@@ -733,16 +733,26 @@ impl Hosted {
     /// drained. `crate::mips` copies every level into it and shows it in
     /// this one's place.
     /// (LarpCity PR #5691: heap compaction.)
-    pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
-        let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
+    pub(crate) fn moved(
+        &self,
+        texture: ID3D12Resource,
+        bytes: u64,
+        piece: Option<Arc<crate::texheap::TexPiece>>,
+    ) -> Arc<Hosted> {
+        let heap = piece
+            .as_ref()
+            .map(|p| p.heap())
+            .or_else(|| crate::texheap::heap_of(&texture))
+            .unwrap_or(0);
         ALIVE[0].fetch_add(1, Relaxed);
         ALIVE[1].fetch_add(bytes, Relaxed);
+        crate::hostmem::track_raw(crate::hostmem::Pool::Streamed, crate::hostmem::Place::Card, bytes);
         let sized = &ALIVE_BY[size_class(bytes)];
         sized[0].fetch_add(1, Relaxed);
         sized[1].fetch_add(bytes, Relaxed);
         MADE[self.kind].fetch_add(1, Relaxed);
         let made = OnceLock::new();
-        let _ = made.set(Some((texture, bytes)));
+        let _ = made.set(Some((texture, bytes, piece)));
         Arc::new(Hosted {
             desc: self.desc,
             title: self.title,
@@ -819,7 +829,13 @@ impl Hosted {
                 made
             })
             .as_ref()
-            .map(|(texture, _)| texture)
+            .map(|(texture, _, _)| texture)
+    }
+
+    /// The owning no-COM `D3D12MA` piece handle when `LARP_CROSSARCH_TEXHEAP=1`
+    /// allocated this texture from a pooled heap.
+    pub(crate) fn piece(&self) -> Option<Arc<crate::texheap::TexPiece>> {
+        self.made.get()?.as_ref()?.2.clone()
     }
 
     /// Makes the texture ahead of the drain that needs it (`crate::mips`'s
@@ -854,9 +870,10 @@ impl Hosted {
         self.early_state.drained(&UNDRAINED);
     }
 
-    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
+    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64, Option<Arc<crate::texheap::TexPiece>>)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-        let (texture, bytes) = crate::resource::placed_host_texture(&self.title)?;
+        let (texture, bytes, piece) = crate::resource::placed_host_texture_pinned(&self.title)?;
+        let piece = piece.map(Arc::new);
         // SAFETY: a live resource. Its allocation size was already returned by the allocator.
         let made = unsafe { texture.GetDesc() };
         // What the footprints go by ([`footprints`]).
@@ -874,6 +891,7 @@ impl Hosted {
         }
         ALIVE[0].fetch_add(1, Relaxed);
         ALIVE[1].fetch_add(bytes, Relaxed);
+        crate::hostmem::track_raw(crate::hostmem::Pool::Streamed, crate::hostmem::Place::Card, bytes);
         let sized = &ALIVE_BY[size_class(bytes)];
         sized[0].fetch_add(1, Relaxed);
         sized[1].fetch_add(bytes, Relaxed);
@@ -881,18 +899,23 @@ impl Hosted {
         MADE_BY[by as usize].fetch_add(1, Relaxed);
         // For the heaps' compaction (`crate::mips` `compact`).
         // (LarpCity PR #5691.)
-        self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
-        Some((texture, bytes))
+        let heap = piece
+            .as_ref()
+            .map(|p| p.heap())
+            .or_else(|| crate::texheap::heap_of(&texture))
+            .unwrap_or(0);
+        self.heap.store(heap, Relaxed);
+        Some((texture, bytes, piece))
     }
 
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+        self.made.get()?.as_ref().map(|(texture, _, _)| texture)
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made.get()?.as_ref().map(|(_, bytes, _)| *bytes)
     }
 
     /// The host had no memory for it (it never will).
@@ -958,15 +981,20 @@ impl Drop for Hosted {
         // (One made early that `made` never took is retired as made.)
         let early = self.early.close();
         // (One that left before any needed it was never made.)
-        let Some((texture, bytes)) = self.made.take().flatten().or(early) else { return };
+        let Some((texture, bytes, piece)) = self.made.take().flatten().or(early) else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
+        crate::hostmem::untrack_raw(crate::hostmem::Pool::Streamed, crate::hostmem::Place::Card, bytes);
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it; keep the D3D12MA piece alive until burial.
+        if let Some(piece) = piece {
+            crate::host::retire((texture, piece));
+        } else {
+            crate::host::retire(texture);
+        }
     }
 }
 

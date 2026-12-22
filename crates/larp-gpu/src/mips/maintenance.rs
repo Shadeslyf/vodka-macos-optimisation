@@ -152,7 +152,7 @@ fn prepare(caller: Caller) {
         let Some(count) = single_plane_subresources(source.desc()) else {
             return Ok(Attempt::Skip);
         };
-        let Some((texture, bytes)) = crate::texheap::relocate(host, old) else {
+        let Some((texture, bytes, piece)) = crate::texheap::relocate_pinned(host, old, source.piece().as_deref()) else {
             COMPACTED[3].fetch_add(1, Relaxed);
             // SAFETY: synchronous result of this thread's relocation.
             return Err(match unsafe { larp_d3d12ma_last_refusal() } {
@@ -161,7 +161,7 @@ fn prepare(caller: Caller) {
                 _ => Refusal::Driver,
             });
         };
-        Ok(Attempt::Placed(source.moved(texture, bytes), count, bytes))
+        Ok(Attempt::Placed(source.moved(texture, bytes, piece.map(Arc::new)), count, bytes))
     });
     drop(history);
     #[cfg(feature = "replay")]

@@ -58,6 +58,9 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Optional owning no-COM `D3D12MA` piece handles kept alongside `kept`
+    /// when `LARP_CROSSARCH_TEXHEAP=1` is active (CrossArch only).
+    kept_pins: Option<Box<[Mutex<Option<std::sync::Arc<crate::texheap::TexPiece>>>]>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset), packed as a bitset (1 = taken, 0 = free).
     next: Mutex<DynamicSlots>,
@@ -875,6 +878,8 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             kept: (0..kept_len).map(|_| Mutex::new(None)).collect(),
+            kept_pins: crate::texheap::crossarch_enabled()
+                .then(|| (0..kept_len).map(|_| Mutex::new(None)).collect()),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -2023,10 +2028,24 @@ impl HostHeap {
         // Keep extraction and recycling under the same allocator lock so
         // the next owner can install its resource as soon as it takes the slot.
         let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
+        let old_pins = self.kept_pins.as_deref().map(|pins| {
+            let mut drained = Vec::new();
+            for slot in &pins[start + self.dynamic_base as usize..end + self.dynamic_base as usize] {
+                if let Some(pin) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    drained.push(pin);
+                }
+            }
+            drained
+        });
         guard.clear_range_count(start, end);
         drop(guard);
         for resource in old {
             crate::host::retire(resource);
+        }
+        if let Some(pins) = old_pins {
+            for pin in pins {
+                crate::host::retire(pin);
+            }
         }
     }
 
@@ -2158,9 +2177,14 @@ impl HostHeap {
         }
     }
 
-    /// Install the new hold before publishing the slot. A running submission
-    /// may still read the displaced resource, so the caller must retire it.
-    fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+    /// Install the new hold (and optional CrossArch `D3D12MA` piece pin)
+    /// before publishing the slot.
+    fn replace_kept_pinned(
+        &self,
+        index: u32,
+        resource: Option<ID3D12Resource>,
+        pin: Option<std::sync::Arc<crate::texheap::TexPiece>>,
+    ) -> (Option<ID3D12Resource>, Option<std::sync::Arc<crate::texheap::TexPiece>>) {
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -2168,20 +2192,32 @@ impl HostHeap {
         if let Some(slot) = self.kept.get(index as usize) {
             let has = resource.is_some();
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // A mip range can change without replacing the resource. The
-            // existing reference already protects every reader of this slot.
             if let (Some(old), Some(new)) = (&*kept, &resource)
                 && old == new
             {
                 self.mark_kept_dynamic(index, true);
-                return None;
+                return (None, None);
             }
             let old = std::mem::replace(&mut *kept, resource);
             drop(kept);
+            let old_pin = self.kept_pins.as_deref().and_then(|pins| {
+                pins.get(index as usize)
+                    .and_then(|p| std::mem::replace(&mut *p.lock().unwrap_or_else(|e| e.into_inner()), pin))
+            });
             self.mark_kept_dynamic(index, has);
-            return old;
+            return (old, old_pin);
         }
-        None
+        (None, None)
+    }
+
+    /// Install the new hold before publishing the slot. A running submission
+    /// may still read the displaced resource, so the caller must retire it.
+    fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        let (old, old_pin) = self.replace_kept_pinned(index, resource, None);
+        if let Some(pin) = old_pin {
+            crate::host::retire(pin);
+        }
+        old
     }
 
     /// Slot `index` now views `resource`. A slot that held it already is
@@ -2201,10 +2237,20 @@ impl HostHeap {
             }
             let old = kept.replace(resource.clone());
             drop(kept);
+            let old_pin = self.kept_pins.as_deref().and_then(|pins| {
+                pins.get(index as usize)
+                    .and_then(|p| p.lock().unwrap_or_else(|e| e.into_inner()).take())
+            });
             self.mark_kept_dynamic(index, true);
             // As in `keep`.
             if let Some(old) = old {
-                crate::host::retire(old);
+                if let Some(pin) = old_pin {
+                    crate::host::retire((old, pin));
+                } else {
+                    crate::host::retire(old);
+                }
+            } else if let Some(pin) = old_pin {
+                crate::host::retire(pin);
             }
         }
     }
@@ -2916,6 +2962,7 @@ impl HostHeap {
             }
             let at = self.write_cpu(index);
             // With the bytes a raw buffer view begins early by.
+            let mut event_pin: Option<std::sync::Arc<crate::texheap::TexPiece>> = None;
             let kept = if later {
                 None
             } else if let Some(title) = super::structure_address(&view) {
@@ -2944,7 +2991,12 @@ impl HostHeap {
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
                     (Some(_), None) => {}
                 }
-                event.map(|(kept, _, shape)| (kept, 0, shape))
+                event.map(|(kept, hosted, shape)| {
+                    if crate::texheap::crossarch_enabled() {
+                        event_pin = hosted.piece();
+                    }
+                    (kept, 0, shape)
+                })
             } else {
                 match make_shaped(&view, at) {
                     Ok(kept) => kept,
@@ -2977,7 +3029,7 @@ impl HostHeap {
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
-            let displaced = self.replace_kept(index, kept.flatten().or(stand_in));
+            let (displaced, displaced_pin) = self.replace_kept_pinned(index, kept.flatten().or(stand_in), event_pin);
             if publish_late {
                 // CPU ordering only. The slotfree fence protects reuse by
                 // the GPU, including writes to write-combined mappings.
@@ -2995,7 +3047,13 @@ impl HostHeap {
             // the retirement queue nor a final COM release blocks this stripe.
             drop(made);
             if let Some(old) = displaced {
-                crate::host::retire(old);
+                if let Some(pin) = displaced_pin {
+                    crate::host::retire((old, pin));
+                } else {
+                    crate::host::retire(old);
+                }
+            } else if let Some(pin) = displaced_pin {
+                crate::host::retire(pin);
             }
             if publication.is_err() && by == By::HeapPass {
                 // Drop any old pick. Looking up the copy again here could
