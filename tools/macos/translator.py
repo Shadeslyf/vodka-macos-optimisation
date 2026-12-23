@@ -39,6 +39,25 @@ SETTINGS = dict(D3DM_MTL4="1", D3DM_ENABLE_METALFX="1", D3DM_SUPPORT_DXR="1",
                 VODKA_PROFILE=PROFILE, MTL_HUD_ENABLED="0")
 
 
+# Targets in MiB. Keep the title's required streaming pool available.
+# The optional category target only affects replaceable geometry and texture detail.
+RAM_PROFILES = {
+    "16": dict(card_mib=8192, stream_mib=2048, kept_mips_mib=96),
+    "24": dict(card_mib=12288, stream_mib=3072, kept_mips_mib=192),
+    "full": {},
+}
+
+
+def series_s_memory(profile):
+    if profile == "auto":
+        # Choose by installed unified memory. Free memory varies with other apps.
+        gib = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1 << 30)
+        if gib <= 0:
+            raise ValueError("Cannot determine installed RAM. Choose --ram-profile 16, 24 or full.")
+        profile = "16" if gib < 24 else "24" if gib < 32 else "full"
+    return dict(profile=profile, **RAM_PROFILES[profile])
+
+
 def binary_ready(native=False, history=False, *, paired=False, binary=None):
     # Both PE files advertise AMD64 for Windows compatibility. Only the
     # ARM64EC executable contains the target-gated host banner in main.rs.
@@ -51,6 +70,8 @@ def binary_ready(native=False, history=False, *, paired=False, binary=None):
         return False
     with binary.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
         return (image.find(b"VODKA_COMPARE_TRANSLATOR") >= 0
+                and (paired or (image.find(b"VODKA_PLAY_PRESET") >= 0
+                                and image.find(b"macOS display controls v2") >= 0))
                 and ((image.find(EC_MARKER) >= 0) == ec_host)
                 and (not native or image.find(b"VODKA_ARM64EC") >= 0)
                 and (not history or image.find(b"LARP_MACOS_DRAW_HISTORY") >= 0))
@@ -195,16 +216,26 @@ def main(argv=None):
     parser.add_argument("translator", choices=("rosetta", CROSS))
     parser.add_argument("--wine", help="Wine root, bin/wine, MetalSharp Wine or CrossOver application")
     parser.add_argument("--gptk", help="GPTK 4 beta 4 redist/lib or containing directory")
-    parser.add_argument("--output", choices=tuple(setup.OUTPUT_SIZES), default="720p",
-                        help="Series S output size, keeping the internal resolution at 1280x720")
+    parser.add_argument("--output", type=setup.play_output, default="720p",
+                        metavar="auto|720p|1080p|qhd|4k|WIDTHxHEIGHT",
+                        help="output size. Named Series S sizes render at 1280x720. For CrossArch --play, "
+                             "auto uses the main display's native size, and auto and exact sizes render natively")
+    parser.add_argument("--render-scale", type=setup.play_scale, metavar="native|0.33..1",
+                        help="internal render size as a ratio of the output for CrossArch --play")
     parser.add_argument("--series-s", action="store_true",
-                        help="Rush Hour at 720p to 1080p with hardware RT, uncapped and no frame generation")
+                        help="Play or run Rush Hour at 720p to 1080p by default with hardware RT, uncapped and no frame generation")
+    parser.add_argument("--draw-distance", type=int, choices=(70, 80, 90, 100),
+                        help="Series S object and grass detail distance in percent. Omit to keep the game setting.")
+    parser.add_argument("--ram-profile", choices=("auto", *RAM_PROFILES),
+                        help="Series S unified memory profile. Full uses the standard game and driver budgets.")
     parser.add_argument("--series-x", action="store_true",
-                        help="Series X, hardware RT, 30 FPS cap, native 1080p and no generated frames by default")
+                        help="Series X, hardware RT, native 1080p and no generated frames by default. Benchmarks keep a 30 FPS cap")
     parser.add_argument("--1440p", dest="native_1440", action="store_true",
                         help="Series X play or Rush Hour at native 2304x1440 (16:10)")
     parser.add_argument("--framegen", action="store_true",
                         help="request MetalFX 2x for Series X play or Rush Hour")
+    parser.add_argument("--mvfg", action="store_true",
+                        help="use motion-vector frame generation at 2x for Series X play")
     parser.add_argument("--vsync", action="store_true",
                         help="synchronize presentation and disable tearing instead of refresh pacing")
     parser.add_argument("--no-vsync", action="store_true",
@@ -215,6 +246,14 @@ def main(argv=None):
     parser.add_argument("--fsr4-src", help="trusted FSR 4 source directory for --play")
     parser.add_argument("--arm64ec", action="store_true",
                         help="use the native host and DLL for play, or compare the DLL on the shared x64 host with --run")
+    parser.add_argument("--low-memory", action="store_true",
+                        help="Series S play with an 8192 MiB card budget and frame generation off")
+    parser.add_argument("--no-framegen", action="store_true",
+                        help="disable frame generation for Series S play")
+    parser.add_argument("--fps", type=setup.play_fps, metavar="uncapped|0|1..1000",
+                        help="game frame-rate cap for --play (CrossArch default uncapped). Rosetta accepts 20, 30, 40 or 60")
+    parser.add_argument("--borderless", action="store_true",
+                        help="start the --play window borderless fullscreen instead of windowed")
     parser.add_argument("--prewarm", action="store_true",
                         help="with --play, prepare all shaders first and preload all pipelines during startup")
     parser.add_argument("--draw-history", type=Path, metavar="DIR",
@@ -231,11 +270,31 @@ def main(argv=None):
     parser.add_argument("--seconds", type=int)
     parser.add_argument("--name", help="Local benchmark name")
     args = parser.parse_args(argv)
-    if args.series_s and (not args.benchmark or not args.rush_hour or args.series_x or args.vsync
-                          or args.output != "1080p" or args.framegen or args.native_1440):
-        parser.error("Use ./start-macos.sh --benchmark --rush-hour --series-s without --framegen or --1440p")
+    # Only interactive play may change the size, scale or cap freely.
+    interactive = args.play and not args.benchmark
+    if args.mvfg:
+        if not (interactive and args.series_x and args.translator == CROSS) or args.framegen:
+            parser.error("Use --mvfg with CrossArch --play --series-x instead of --framegen")
+        args.framegen = True
+    custom_output = args.output not in (*setup.OUTPUT_SIZES, "qhd")
+    if (custom_output or args.render_scale) and not interactive:
+        parser.error("--output auto, --output WIDTHxHEIGHT and --render-scale require normal --play")
+    if args.output == "qhd" and (not args.play or args.benchmark):
+        parser.error("QHD requires normal play")
+    if args.low_memory or args.no_framegen:
+        if not args.play or args.benchmark or args.series_x:
+            parser.error("--low-memory and --no-framegen require normal Series S play")
+    if (args.fps or args.borderless) and (not args.play or args.benchmark):
+        parser.error("--fps and --borderless are only available for normal play")
+    if (args.ram_profile or args.draw_distance) and not args.series_s:
+        parser.error("--ram-profile and --draw-distance require --series-s")
+    if args.series_s and (not args.play or not args.arm64ec or args.series_x
+                          or args.framegen or args.native_1440 or args.low_memory):
+        parser.error("Use --series-s with ARM64EC --play or --benchmark --rush-hour. Omit --low-memory and Series X options.")
+    if args.series_s and args.benchmark and (not args.rush_hour or args.vsync or args.output != "1080p"):
+        parser.error("Use --benchmark --rush-hour --series-s without VSync, cap or resolution overrides")
     if args.series_s and ((args.fsr4 or os.getenv("VODKA_FSR4", "off")) not in ("", "off") or args.fsr4_src):
-        parser.error("Series S Rush Hour requires MetalFX. Use --fsr4 off.")
+        parser.error("The uncapped Series S preset requires MetalFX. Use --fsr4 off.")
     if args.no_vsync and not (args.benchmark and args.rush_hour and args.framegen):
         parser.error("Benchmark --no-vsync requires --rush-hour and --framegen")
     if args.benchmark:
@@ -248,6 +307,8 @@ def main(argv=None):
     if args.native_1440 or args.framegen:
         if not (args.play and args.series_x) or (args.benchmark and not args.rush_hour):
             parser.error("--1440p and --framegen require --play --series-x or --benchmark --rush-hour")
+        if args.native_1440 and args.output != "1080p":
+            parser.error("Choose --1440p or another --output size")
     if args.arm64ec:
         if args.translator != CROSS or not (args.play or args.run):
             parser.error("--arm64ec requires crossarch and --play or --run")
@@ -258,16 +319,20 @@ def main(argv=None):
     binary = EC_HOST if native_host else BINARY
     variant = "crossarch-ec" if args.arm64ec else args.translator
     if args.series_x:
-        if not (args.play or args.run) or args.output != "1080p":
-            parser.error("--series-x requires --output 1080p and --play or --run")
-        if (args.fsr4 or os.getenv("VODKA_FSR4", "off")) not in ("", "off") or args.fsr4_src:
+        if not (args.play or args.run) or (args.output != "1080p" and not interactive):
+            parser.error("--series-x requires --play or --run. Benchmarks and comparisons require --output 1080p.")
+        if not interactive and ((args.fsr4 or os.getenv("VODKA_FSR4", "off")) not in ("", "off") or args.fsr4_src):
             parser.error("Use --fsr4 off for the native Series X measurement")
         # Keep the existing Series X prefix and cache. The pipeline manifest
         # still checks compatibility, including the selected resolution.
         variant += "-x1080"
     if (args.fsr4 or args.fsr4_src) and not args.play:
         parser.error("--fsr4 and --fsr4-src require --play")
-    fsr4_env = setup.fsr4_settings(args.fsr4, args.fsr4_src) if args.play and not (args.series_x or args.series_s) else {}
+    # Story play honors the F10 choice even at 1:1. Measurements keep their
+    # fixed backend regardless of what the player last selected.
+    fsr4_env = {}
+    if interactive and not args.series_s and (args.fsr4 or os.getenv("VODKA_FSR4")) != "off":
+        fsr4_env = setup.fsr4_settings(args.fsr4, args.fsr4_src)
     if args.prewarm and not args.play:
         parser.error("--prewarm requires --play")
     history = None
@@ -279,6 +344,9 @@ def main(argv=None):
             parser.error("Choose a pipelines directory containing drawn-pipelines.txt")
     if args.run is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.run):
         parser.error("--run needs a new pair name using letters, numbers, underscores or hyphens")
+    output_size = args.output
+    if args.output == "auto":
+        output_size = setup.launch_output("auto", None)
     saved = setup.load_paths()
     wine, lib, version = resolve_runtime(args.translator, saved, args.wine, args.gptk)
     print(f"Runtime: {args.translator} with D3DMetal {version}\nWine: {wine}\nGraphics: {lib}", flush=True)
@@ -295,6 +363,10 @@ def main(argv=None):
             raise ValueError(f"Run ./start-macos.sh {build} first to prepare the requested host.")
         if not binary_ready(args.arm64ec, history, paired=bool(args.run), binary=binary):
             raise ValueError(f"Rebuild with ./start-macos.sh {build} for the requested launch options.")
+        if args.mvfg:
+            with binary.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
+                if image.find(b"LARP_MACOS_MVFG") < 0:
+                    raise ValueError(f"Rebuild with ./start-macos.sh {build} for direct MVFG.")
 
     session = None
     if args.benchmark:
@@ -325,10 +397,13 @@ def main(argv=None):
                 raise ValueError("Rebuild for Series S Rush Hour with ./start-macos.sh --setup-crossarch")
             if any(image.find(key.encode()) < 0 for key in sampling):
                 raise ValueError("Rebuild for isolated D3DMetal pipeline caches before testing sampling flags.")
+            if (os.getenv("LARP_THIN_STEAL_SMALLEST") == "surplus"
+                    and image.find(b"LARP_THIN_STEAL_SMALLEST=surplus") < 0):
+                raise ValueError("Rebuild for LARP_THIN_STEAL_SMALLEST=surplus before measuring submitter work.")
             if os.environ.get("LARP_HEAP_DIRECT") == "parallel" and image.find(b"LARP_HEAP_DIRECT=parallel") < 0:
                 raise ValueError("Rebuild for LARP_HEAP_DIRECT=parallel before measuring striped writes.")
             for key in ("LARP_MACOS_FOLIAGE", "LARP_MACOS_EC_RECORDS", "VODKA_BATCH_READBACKS",
-                        "LARP_MACOS_GI_PROBES", "LARP_SUBMIT_AHEAD", "LARP_MACOS_FOLIAGE_V2", "LARP_TEXTURE_AT_CACHE",
+                        "LARP_MACOS_GI_PROBES", "LARP_SUBMIT_AHEAD", "LARP_CARRIERS", "LARP_MACOS_FOLIAGE_V2", "LARP_TEXTURE_AT_CACHE",
                         "LARP_PIXEL_WAVE_SKIP", "LARP_WATER_TAPS", "LARP_SUN_TILE_PACK", "LARP_MACOS_VIEW_SCAN", "LARP_MACOS_SPLIT_UNORM",
                         "LARP_MACOS_RT_VERTEX_COPY", "LARP_MACOS_BARRIER_LOOKAHEAD",
                         "LARP_MESH_DECLARED_PRUNE", "LARP_MACOS_MESH_PACK", "LARP_MACOS_MESH_DEPTH",
@@ -340,30 +415,66 @@ def main(argv=None):
     # Use the same scheduling request on both sides of a comparison. Never
     # inherit WINE_THREAD_QOS or change Wine's regular launcher environment.
     overrides = {"WINE_THREAD_QOS": "1"} if args.thread_qos else {}
-    if args.output != "720p":
-        scale = "1.0" if args.play and not args.benchmark and args.output == "1080p" else setup.SERIES_S_SCALES[args.output]
-        if args.play and not args.benchmark and os.environ.get("LARP_UPSCALER_SCALE"):
-            scale = os.environ["LARP_UPSCALER_SCALE"]
+    if args.output == "qhd":
+        # Produce the 16:9 picture at panel height before Wine scales the window.
+        overrides.update(LARP_RESOLUTION="2560x1440", LARP_UPSCALER_SCALE="0.5")
+    elif custom_output:
+        overrides.update(LARP_RESOLUTION=output_size, LARP_UPSCALER_SCALE=setup.RENDER_SCALES["native"])
+    elif args.output != "720p":
         overrides.update(LARP_RESOLUTION=setup.OUTPUT_SIZES[args.output],
-                         LARP_UPSCALER_SCALE=scale)
-        if args.play and not args.benchmark and not args.series_x:
-            overrides["LARP_FRAME_GENERATION"] = os.environ.get("LARP_FRAME_GENERATION", "off")
+                         LARP_UPSCALER_SCALE=setup.SERIES_S_SCALES[args.output])
     if args.series_x:
         # Use the temporal scaler as 1:1 AA. Never count interpolated frames
         # or inherit a saved FSR mode when measuring native Series X.
-        overrides.update(LARP_RESOLUTION="2304x1440" if args.native_1440 else "1920x1080",
+        size = overrides.get("LARP_RESOLUTION", SETTINGS["LARP_RESOLUTION"])
+        overrides.update(LARP_RESOLUTION="2304x1440" if args.native_1440 else size,
                          LARP_UPSCALER="dlss", LARP_UPSCALER_SCALE="1.0",
                          LARP_FRAME_GENERATOR="dlss", LARP_FRAME_GENERATION="2x" if args.framegen else "off",
                          LARP_FRAME_RATE="30", LARP_RT="hardware")
-        if args.framegen:
+        # A user can enable 2x from F10 even if Series X starts with it off.
+        if args.framegen or (args.play and not args.benchmark):
             overrides["LARP_MVFG_FALLBACK"] = "0"
-            if args.benchmark and os.getenv("LARP_MACOS_INLINE_FG") == "1":
-                overrides["LARP_MACOS_INLINE_FG"] = "1"
+        if args.mvfg:
+            overrides["LARP_MACOS_MVFG"] = "1"
+        if args.framegen and args.benchmark and os.getenv("LARP_MACOS_INLINE_FG") == "1":
+            overrides["LARP_MACOS_INLINE_FG"] = "1"
+    # DXGI can still impose a smaller card budget. These are not process RAM limits.
+    budget = ["--card-budget", "8192"] if args.low_memory else []
+    memory = None
     if args.series_s:
         overrides.update(LARP_UPSCALER="dlss", LARP_FRAME_GENERATION="off",
                          LARP_FRAME_RATE="0", LARP_RT="hardware")
+        memory = series_s_memory(args.ram_profile or "full")
+        picture = "720p → 1080p • hardware RT • uncapped" if args.benchmark else "hardware RT"
+        print(f"Series S • {picture} • frame generation off • RAM profile {memory['profile']}", flush=True)
+        if args.draw_distance:
+            # This is a visual tradeoff, independent of the Mac's memory size.
+            overrides["LARP_DRAW_SCALE"] = f"{args.draw_distance}%"
+            print(f"Draw distance {args.draw_distance}% for objects and grass", flush=True)
+        if memory["profile"] != "full":
+            budget = ["--card-budget", str(memory["card_mib"]), "--stream-budget", str(memory["stream_mib"])]
+            # Keep vodka.sh's decoded zlib cache disabled on every memory profile.
+            overrides["LARP_KEPT_MIPS_MB"] = str(memory["kept_mips_mib"])
+            print(f"Card budget {memory['card_mib']} MiB • streaming target {memory['stream_mib']} MiB • "
+                  "texture and geometry detail may drop", flush=True)
+    if args.low_memory or args.no_framegen:
+        overrides["LARP_FRAME_GENERATION"] = "off"
+    if args.low_memory:
+        print("Series S • 8192 MiB card budget • frame generation off • total memory may be higher", flush=True)
     if args.vsync and not args.no_vsync:
         overrides.update(LARP_VSYNC="1", LARP_NO_TEARING="1")
+    if args.render_scale:
+        overrides["LARP_UPSCALER_SCALE"] = args.render_scale
+    if args.fps:
+        overrides["LARP_FRAME_RATE"] = args.fps
+    elif interactive:
+        overrides["LARP_FRAME_RATE"] = "0"
+    if interactive:
+        picture = {**SETTINGS, **overrides}
+        cap = "uncapped" if picture["LARP_FRAME_RATE"] == "0" else picture["LARP_FRAME_RATE"] + " FPS cap"
+        print(f"Output {picture['LARP_RESOLUTION']} • render scale {picture['LARP_UPSCALER_SCALE']} • {cap}", flush=True)
+    if args.borderless:
+        overrides["LARP_DISPLAY_MODE"] = "borderless"
     if launch:
         if native_host:
             overrides["VODKA_PROFILE"] = "release"
@@ -429,9 +540,10 @@ def main(argv=None):
                 "LARP_AUDIO_TIMING", "LARP_MACOS_STEREO", "LARP_PIPELINE_WORKERS",
                 "LARP_PHOTO_DIR", "LARP_ANISOTROPY", "LARP_BARRIER_PRUNE", "LARP_RAIN_FIX",
                 "LARP_MACOS_FAST_WAIT", "LARP_MACOS_STREAMING", "LARP_MACOS_COMPOSITE",
-                "LARP_HDR", "LARP_MACOS_HDR_COMPOSITE",
+                "LARP_HDR", "LARP_MACOS_HDR_COMPOSITE", "LARP_METALFX_FG_OUTPUT_REAL",
                 "LARP_MACOS_DIRECT_RECORDS", "LARP_MACOS_NATIVE_F16", "LARP_MACOS_PAGE_READS",
                 "LARP_MACOS_HITCH_REPLAY", "LARP_MACOS_TRACE_REPLAY", "LARP_MACOS_SHARE_STATES",
+                "LARP_MACOS_CACHED_DRAWS",
                 "LARP_MACOS_FIRST_USE", "LARP_MACOS_SHARED_PSO", "LARP_MACOS_NATIVE_PREWARM",
                 "LARP_MACOS_FSR4_INLINE", "LARP_SHARPEN_RCAS_TILE", "LARP_CARD_TIMES",
                 "LARP_MACOS_RT_REUSE", "LARP_MACOS_RT_COPIES",
@@ -441,16 +553,25 @@ def main(argv=None):
                 "LARP_CROSSARCH_TEXHEAP", "LARP_CROSSARCH_OWNEDSLAB", "LARP_CROSSARCH_HEAPS",
             ):
                 env[key] = value
+        if not args.benchmark:
+            # Decoder diagnostics for #3. Keep timing comparisons isolated.
+            for key in ("LARP_XMA_SIMD", "LARP_DSP_SIMD", "LARP_AUDIO_ASYNC"):
+                if os.environ.get(key) in ("0", "1"):
+                    env[key] = os.environ[key]
         if not args.benchmark and env.get("LARP_MACOS_NATIVE_F16") == "color":
             del env["LARP_MACOS_NATIVE_F16"]
         if args.benchmark:
+            # VODKA 0.9's adaptive flip hold adds a second delay below the
+            # preset cap on CrossArch. It can make Rush Hour miss timed inputs.
+            # Keep the title cap and VSync, and leave interactive F10 editable.
+            env["LARP_FRAME_PACING"] = "0"
             env.update(sampling)
             if profiles:
                 env["LARP_SHADER_PROFILES"] = profiles
             if os.environ.get("LARP_HEAP_DIRECT") == "parallel":
                 env["LARP_HEAP_DIRECT"] = "parallel"
             for key in ("LARP_MACOS_FAST_RCP", "LARP_CLZERO_STATS",
-                        "LARP_MACOS_GI_PROBES", "LARP_SUBMIT_AHEAD", "LARP_MACOS_FOLIAGE_V2", "LARP_TEXTURE_AT_CACHE",
+                        "LARP_MACOS_GI_PROBES", "LARP_SUBMIT_AHEAD", "LARP_CARRIERS", "LARP_MACOS_FOLIAGE_V2", "LARP_TEXTURE_AT_CACHE",
                         "LARP_PIXEL_WAVE_SKIP", "LARP_WATER_TAPS", "LARP_SUN_TILE_PACK", "LARP_MACOS_VIEW_SCAN", "LARP_MACOS_SPLIT_UNORM",
                         "LARP_IDLE_THREADS", "LARP_HEAP_SCATTER", "LARP_MACOS_RT_SPECIALIZE",
                         "LARP_MACOS_RT_VERTEX_COPY", "LARP_MACOS_BARRIER_LOOKAHEAD",
@@ -463,7 +584,8 @@ def main(argv=None):
                     env[key] = "1"
             # Restrict runtime experiments to isolated benchmark saves.
             # In particular, fast-trace BLAS may exceed fixed title slots.
-            for key, choices in (("LARP_THIN_THREADS", ("4", "5", "6", "7", "8")),
+            for key, choices in (("LARP_THIN_STEAL_SMALLEST", ("0", "1", "surplus")),
+                                 ("LARP_THIN_THREADS", ("4", "5", "6", "7", "8")),
                                  ("LARP_DSTORAGE_WORKERS", ("4", "8", "12")),
                                  ("LARP_HEAP_COALESCE", ("0", "1")),
                                  ("LARP_HEAP_GAP", ("0", "2048", "4096")),
@@ -476,10 +598,18 @@ def main(argv=None):
                     env[key] = value
             session = benchmark.Session(HOME, args.name, args.record, args.seconds, rush_hour=args.rush_hour)
             data = session.data
-            session.configure(env, series_s=args.series_s, visuals=os.environ.get("VODKA_BENCHMARK_VISUALS") == "1",
+            session.configure(env, series_s=args.series_s, memory=memory, draw_distance=args.draw_distance,
+                              visuals=os.environ.get("VODKA_BENCHMARK_VISUALS") == "1",
                               motion=os.environ.get("VODKA_BENCHMARK_MOTION") == "1",
                               guided=os.environ.get("VODKA_BENCHMARK_GUIDED") == "1")
         else:
+            if args.translator == CROSS:
+                # Only the interactive Mac menu may change launch defaults for
+                # the current session. Keep measurements and probes pinned.
+                compact = memory and memory["profile"] != "full"
+                env["VODKA_PLAY_PRESET"] = "low-memory" if args.low_memory or compact else "standard"
+            else:
+                env["VODKA_PLAY_PRESET"] = "rosetta"
             data = HOME/"data"
             data.mkdir(exist_ok=True)
             print(f"Using your regular save folder {data}", flush=True)
@@ -494,7 +624,8 @@ def main(argv=None):
             print("Prewarming shaders and pipelines before launch. This can take a long time.", flush=True)
             # The prewarm subcommand includes this prefix's captured shader containers.
             # Run it with the same executable, device, settings and cache as play.
-            subprocess.run(["sh", "tools/macos/vodka.sh", "prewarm", str(game.parent)],
+            subprocess.run(["sh", "tools/macos/vodka.sh", "prewarm", str(game.parent),
+                            "--console", "series-x" if args.series_x else "series-s"],
                            env=env.copy(), cwd=ROOT, check=True)
             env["LARP_LAZY_PIPELINES"] = "0"
             print("Shader preparation finished. Starting with full pipeline preloading.", flush=True)
@@ -513,7 +644,7 @@ def main(argv=None):
     with log.open("xb") as stream, host_pressure.monitor(log, monitor, benchmark=args.benchmark), \
             benchmark_clocks.monitor(log, args.benchmark):
         subprocess.run(["sh", "tools/macos/vodka.sh", "run", "--console", "series-x" if args.series_x else "series-s", str(game),
-                        "--execute", "--", "-skipToIIS"], env=env, cwd=ROOT, stdout=stream,
+                        *budget, "--execute", "--", "-skipToIIS"], env=env, cwd=ROOT, stdout=stream,
                        stderr=subprocess.STDOUT, check=True)
     if session:
         session.finish(log, manifest["binary"])

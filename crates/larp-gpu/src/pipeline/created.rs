@@ -45,6 +45,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -63,7 +64,7 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the pipelines actually drawn in earlier runs, a line each, so
 /// the next launch preloads them into RAM during startup (`make::listed`).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
-/// Subset of actual draws that blocked a frame for at least half a second.
+/// Previously drawn pipelines that incurred a long wait or delayed a slow frame.
 /// Used only to rank predictions. This list never establishes a cache hit.
 const HITCH_FILE: &str = "macos-hitch-pipelines.txt";
 // Creation order can be months older than the last hitch. Keep this small
@@ -207,6 +208,7 @@ struct Noted {
     fresh_drawn: Vec<String>,
     fresh_hitches: HashSet<String>,
     recent_depth: Vec<String>,
+    short_depth: Vec<(Instant, String)>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -270,19 +272,62 @@ pub(super) fn hitches() -> HashSet<String> {
     read_keys(&dir.join(HITCH_FILE))
 }
 
-/// Only called after a successful slow first use. Do no file work on
-/// the list translator, and collapse workers waiting on the same draw.
-pub(super) fn note_recent_depth(key: &str) {
-    if super::blobs::dir().is_none() {
-        return;
-    }
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    let recent = &mut noted.get_or_insert_with(Noted::default).recent_depth;
+fn remember_depth(recent: &mut Vec<String>, key: &str) {
     if !recent.iter().any(|k| k == key) {
         if recent.len() == RECENT_LIMIT {
             recent.remove(0);
         }
         recent.push(key.to_owned());
+    }
+}
+
+// Only successful, exact draws waiting at least 50 ms reach this path.
+// A 228 ms material wait produced a 273 ms frame. In another frame two
+// different waits of 81 and 66 ms both missed the 100 ms history cutoff.
+// Retain a bounded set of completion times until presentation can confirm
+// the hitch. Never add wait times across overlapping recording workers.
+pub(super) fn note_depth_wait(key: &str, recent: bool, short: Option<Instant>) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if recent {
+        remember_depth(&mut noted.recent_depth, key);
+    }
+    if let Some(ended) = short {
+        if noted.short_depth.len() >= 32 {
+            noted.short_depth.remove(0);
+        }
+        noted.short_depth.push((ended, key.to_owned()));
+    }
+}
+
+impl Noted {
+    fn confirm_depth(&mut self, before: Instant, now: Instant, severe: bool) -> bool {
+        let mut matched = false;
+        self.short_depth.retain(|(at, key)| {
+            if before < *at && *at <= now {
+                if severe {
+                    self.fresh_hitches.insert(key.clone());
+                }
+                remember_depth(&mut self.recent_depth, key);
+                matched = true;
+            }
+            *at > now
+        });
+        matched
+    }
+}
+
+// Never wait for a worker or the cache writer on the presentation path.
+// An overlooked hint only affects next launch's prewarm order.
+pub(super) fn confirm_depth_frame(before: Instant, now: Instant, severe: bool) {
+    if let Ok(mut guard) = NOTED.try_lock()
+        && let Some(noted) = guard.as_mut()
+        && noted.confirm_depth(before, now, severe)
+    {
+        super::blobs::note_slow_draw();
     }
 }
 
@@ -491,11 +536,16 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
     // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
     // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
     // key without a terminator. Stop on a real read error.
-    const MAX_LINE: usize = 32 + 2 + 1; // key, CRLF, and one byte to detect an overlong line
+    // Use one read bound. Only the prefix check below decides where a
+    // text editor's UTF-8 signature is allowed.
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    const MAX_LINE: usize = BOM.len() + 32 + 2 + 1; // BOM, key, CRLF, overflow byte
+    let mut first = true;
     let mut keys = HashSet::new();
     let mut buf = Vec::with_capacity(MAX_LINE);
     loop {
         buf.clear();
+        let at_start = std::mem::take(&mut first);
         match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(MAX_LINE) => {
@@ -506,7 +556,8 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
             }
             Ok(_) => {}
         }
-        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        let buf = if at_start { buf.strip_prefix(BOM).unwrap_or(&buf) } else { &buf };
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(buf);
         if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             let key = std::str::from_utf8(line).expect("ASCII hex");
             if !keys.contains(key) {
@@ -1567,6 +1618,32 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_hints_accept_a_utf8_signature_only_at_byte_zero() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        for ending in ["", "\n", "\r\n"] {
+            let text = format!("\u{feff}{a}{ending}");
+            let reader = BufReader::with_capacity(1, text.as_bytes());
+            assert_eq!(read_key_lines(reader), HashSet::from([a.to_owned()]));
+        }
+        for prefix in ["", "\u{feff}", "\u{feff}\u{feff}"] {
+            let text = format!("{prefix}{a}0\n\u{feff}{a}\n{b}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([b.to_owned()]));
+        }
+    }
+
+    #[test]
+    fn embedded_signatures_reject_only_the_affected_hint() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        let c = "11111111111111111111111111111111";
+        for bad in [format!("\u{feff}{b}"), format!("{}\u{feff}{}", &b[..16], &b[16..])] {
+            let text = format!("{a}\r\n{bad}\r\n{c}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([a.to_owned(), c.to_owned()]));
+        }
+    }
+
+    #[test]
     fn malformed_pipeline_hints_cannot_hide_later_drawn_or_quad_keys() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("larp-hints-{}-{nonce}", std::process::id()));
@@ -1615,6 +1692,40 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path)?, format!("{one}\n{two}\n{one}\n"));
         assert_eq!(read_keys(&path), HashSet::from([one, two]));
         std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn recent_depth_keeps_short_frame_hints_out_of_permanent_history() {
+        let before = Instant::now();
+        let end = before + std::time::Duration::from_millis(160);
+        let mut noted = Noted::default();
+        for key in ["one", "three", "three", "six"] {
+            noted.short_depth.push((end, key.to_owned()));
+        }
+        assert!(noted.confirm_depth(before, end, false));
+        assert_eq!(noted.recent_depth, ["one", "three", "six"]);
+        assert!(noted.fresh_hitches.is_empty());
+        assert!(noted.short_depth.is_empty());
+    }
+
+    #[test]
+    fn recent_depth_confirms_only_waits_finishing_in_the_slow_frame() {
+        use std::time::Duration;
+        let before = Instant::now();
+        let at = |ms| before + Duration::from_millis(ms);
+        let mut noted = Noted::default();
+        for (ms, key) in [(0, "stale"), (81, "first"), (82, "first"),
+            (147, "second"), (300, "future"), (252, "end")] {
+            noted.short_depth.push((at(ms), key.to_owned()));
+        }
+        assert!(noted.confirm_depth(before, at(252), true));
+        assert_eq!(noted.recent_depth, ["first", "second", "end"]);
+        assert_eq!(noted.fresh_hitches.len(), 3);
+        assert!(noted.recent_depth.iter().all(|k| noted.fresh_hitches.contains(k)));
+        assert_eq!(noted.short_depth, [(at(300), "future".to_owned())]);
+        assert!(!noted.confirm_depth(at(252), at(299), true));
+        assert!(!noted.confirm_depth(at(300), at(601), true));
+        assert!(noted.short_depth.is_empty());
     }
 
     #[test]

@@ -449,15 +449,39 @@ pub(super) fn eligible(p: &Pending) -> bool {
         && super::super::skipped_shader(&p.shaders).is_none()
 }
 
-pub(super) fn depth_replay(mode: Option<&str>) -> bool {
-    matches!(mode, Some("depth" | "history"))
+// Series X previously recorded successful depth draws but ignored them at
+// startup. Recompiling the same missing mesh/pixel pairs delayed a single
+// frame by over 750 ms. Use the same selection to learn and restore them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HitchReplay {
+    Off,
+    Single,
+    Depth,
+    History,
 }
 
-// Series X has its own prediction policy. It used to drop even exact
-// recorded stalls before handing them to the opt-in disk reader. In Rush
-// Hour this made the same depth draw block for 600–730 ms on every drive.
-fn read_hitch_history(extended: bool, series_x: bool, replay: Option<&str>) -> bool {
-    extended && (!series_x || replay == Some("1") || depth_replay(replay))
+impl HitchReplay {
+    fn select(extended: bool, series_x: bool, mode: Option<&str>) -> Self {
+        match mode {
+            Some("history") => Self::History,
+            Some("depth") => Self::Depth,
+            Some("1") => Self::Single,
+            None if extended && series_x => Self::Depth,
+            _ => Self::Off,
+        }
+    }
+
+    pub(super) fn current() -> Self {
+        Self::select(
+            extended_loading(),
+            crate::console::current() == crate::console::Console::SeriesX,
+            std::env::var("LARP_MACOS_HITCH_REPLAY").ok().as_deref(),
+        )
+    }
+
+    pub(super) fn depth(self) -> bool {
+        matches!(self, Self::Depth | Self::History)
+    }
 }
 
 // Run once while the game is already waiting on the loading barrier.
@@ -482,8 +506,9 @@ pub(super) fn prepare() -> usize {
     };
     let extended = extended_loading();
     let cross = extended && crate::console::current() == crate::console::Console::SeriesX;
-    let replay = std::env::var("LARP_MACOS_HITCH_REPLAY").ok();
-    let hitches = if read_hitch_history(extended, cross, replay.as_deref()) {
+    // Only Series S predicts siblings from hitch history. On Series X
+    // the background reader owns the file I/O and checks exact keys.
+    let hitches = if extended && !cross {
         super::super::created::hitches()
     } else {
         HashSet::new()
@@ -568,8 +593,13 @@ pub(super) fn prepare() -> usize {
         let hints = ranked.map(|((pixel, pair), p)| (pixel, pair, p));
         plan.streaming = streaming_candidates(hints, slots, reserve, extended);
     }
-    if count > 0 && extended && room_for_predictions(true, avail_memory_headroom()) {
-        plan.cached = cached_draws::start(slots, hitches);
+    // A fully warm Series S prefix can have no speculative jobs left, yet
+    // still lack a logged pipeline whose container only streams in later.
+    if extended && room_for_predictions(true, avail_memory_headroom()) {
+        let replay = HitchReplay::current();
+        if count > 0 || cross || replay.depth() {
+            plan.cached = cached_draws::start(slots, (!cross).then_some(hitches), replay);
+        }
     }
     let _ = PLAN.set(Mutex::new(plan));
     count
@@ -607,6 +637,14 @@ fn extended_loading() -> bool {
         && std::env::var("LARP_MACOS_OVERLAP_PREWARM").as_deref() == Ok("extended"))
 }
 
+// A warm cache can leave no speculative work, even though a recorded
+// draw is absent from the initial list. Still poll the reader in that case.
+pub(super) fn needs_tail(predicted: usize) -> bool {
+    predicted > 0 || PLAN.get().is_some_and(|plan| {
+        plan.lock().unwrap_or_else(|e| e.into_inner()).cached.is_some()
+    })
+}
+
 pub(super) fn start_loading_tail() {
     let _ = LOADING_TAIL.set(Instant::now());
 }
@@ -640,9 +678,6 @@ pub(super) fn single_target(g: &GraphicsState) -> bool {
     g.targets.NumRenderTargets == 1 && g.is_depth_tested_geometry()
 }
 
-// A successful three-target draw can stall for 340 ms alongside a second
-// compile in the same frame. Only the opt-in depth reader
-// can reuse this exact state. Do not widen single_target() for predictions.
 pub(super) fn hitch_threshold(depth: bool) -> Duration {
     Duration::from_millis(if depth { 250 } else { 500 })
 }
@@ -653,11 +688,14 @@ pub(super) fn record_depth_stall(g: &GraphicsState, depth: bool) -> bool {
 
 // A six-target material blocked two recording workers for up to 347 ms.
 // These states must never feed single-target predictions. Admit only a
-// successful mesh/pixel draw with a long wait, or its exact saved hitch key.
-pub(super) fn exact_material_stall(
-    g: &GraphicsState, depth: bool, mesh_pixel: bool, long_wait: bool,
-) -> bool {
-    depth && mesh_pixel && long_wait && g.targets.NumRenderTargets == 6 && g.is_depth_tested_geometry()
+// successful mesh/pixel draw. Short waits must additionally be confirmed
+// by a slow presentation before the key is eligible for disk recovery.
+pub(super) fn material_depth(g: &GraphicsState, depth: bool, mesh_pixel: bool) -> bool {
+    depth && mesh_pixel && g.targets.NumRenderTargets == 6 && g.is_depth_tested_geometry()
+}
+
+fn exact_material_stall(g: &GraphicsState, depth: bool, mesh_pixel: bool, hitch: bool) -> bool {
+    hitch && material_depth(g, depth, mesh_pixel)
 }
 
 // Snapshot references under the lock and build the index after releasing it.
@@ -892,7 +930,16 @@ fn smooth_frames(previous: usize, us: u32, stalled: bool) -> usize {
     }
 }
 
-pub(crate) fn observe_frame(us: u32, stalled: bool) {
+pub(crate) fn observe_frame(us: u32, stalled: bool, before: Instant, now: Instant) {
+    // Several Series S frames spent 66–123 ms waiting on a depth PSO,
+    // short of the severe hitch threshold. Keep those exact keys in
+    // bounded recent history only. Workers can overlap, so use wall time.
+    if stalled && us > 100_000 {
+        let severe = us > 250_000;
+        if severe || crate::console::current() == crate::console::Console::SeriesS {
+            super::super::created::confirm_depth_frame(before, now, severe);
+        }
+    }
     if PLAN.get().is_none() {
         return;
     }
@@ -1067,15 +1114,18 @@ mod tests {
     }
 
     #[test]
-    fn series_x_hitch_replay_requires_explicit_opt_in_and_loading_overlap() {
-        for mode in [None, Some("0"), Some("unknown")] {
-            assert!(!read_hitch_history(true, true, mode));
-            assert!(read_hitch_history(true, false, mode));
-        }
-        for mode in [Some("1"), Some("depth"), Some("history")] {
-            assert!(read_hitch_history(true, true, mode));
-            assert!(!read_hitch_history(false, true, mode));
-            assert!(!read_hitch_history(false, false, mode));
+    fn series_x_recovers_depth_draws_during_extended_loading_by_default() {
+        use HitchReplay::*;
+        assert_eq!(HitchReplay::select(true, true, None), Depth);
+        assert!(HitchReplay::select(true, true, None).depth());
+        assert_eq!(HitchReplay::select(false, true, None), Off);
+        assert_eq!(HitchReplay::select(true, false, None), Off);
+        for series_x in [true, false] {
+            for (setting, expected) in [
+                ("0", Off), ("unknown", Off), ("1", Single), ("depth", Depth), ("history", History),
+            ] {
+                assert_eq!(HitchReplay::select(true, series_x, Some(setting)), expected);
+            }
         }
         assert!(Duration::from_millis(341) >= hitch_threshold(true));
         assert!(Duration::from_millis(249) < hitch_threshold(true));
@@ -1497,7 +1547,7 @@ mod tests {
                 unseen.push((stages, key));
             }
         }
-        let workers = worker_count().initial.min(24);
+        let workers = worker_count().0.initial.min(24);
         let compare = |variants: bool| {
             let mut scores: Vec<_> = unseen.iter().map(|(s, k)| {
                 let features = if variants { *s } else { Features { variants: Stages::default(), ..*s } };

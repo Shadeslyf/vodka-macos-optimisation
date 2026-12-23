@@ -215,6 +215,24 @@ pub fn host_covers(o: &Options) -> bool {
     }
 }
 
+/// An explicit output can fit while the usual supersampled interface does
+/// not (e.g. a portrait panel would get a 3840×6827 HUD). Fit only that
+/// auxiliary plane, preserving the requested output, camera and aspect.
+/// The caller still checks host_covers before starting the patcher.
+pub(crate) fn explicit_output(res: (u32, u32)) -> Options {
+    let mut o = Options { res: Some(res), hosted: true, ..Default::default() };
+    let (w, h) = res;
+    let area = u64::from(w) * u64::from(h);
+    if area > 0 && area <= 14_400_000 && !host_covers(&o) {
+        // Leave room for rounding each dimension to whole pixels. Never
+        // scale the UI below the output's own resolution.
+        let factor = (14_400_000.0 / area as f64).sqrt();
+        let k = (factor - 1.0 / w.min(h) as f64).max(1.0);
+        o.hud_scale = Some(ui_scale(w, h) / k);
+    }
+    o
+}
+
 /// Resolution and aspect: preset table, pool assert, UI composite projection, default viewport, in-game screen
 /// rectangle, camera aspect (3D and cutscenes), FOV aspect factor.
 fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, hosted: bool, read: Read) -> Option<Vec<Patch>> {
@@ -503,7 +521,11 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
 const UI_SIZE: usize = 0x92D7924;
 const HUD_UPDATE: usize = 0x590C90; // per-wrapper update (rcx = wrapper): viewport re-apply, Advance, display
 const HUD_HASHES: [u32; 2] = [0x944FA9D9, 0x3D88F3F5]; // joaat("hud"), joaat("minimap") at [[wrapper+0xb0]]
-pub const HUD_MEM: usize = 0x2000;
+// HUD_UPDATE writes thread IDs on every call. Sharing a host page with the
+// translated stubs makes CrossArch invalidate code on each store (#32).
+// alloc_near reserves at 64 KiB boundaries. Keep code a full 16 KiB away.
+const HUD_CODE: usize = 0x4000;
+pub const HUD_MEM: usize = HUD_CODE + 0x4000;
 /// Bytes for the moved page array of the page pool (its qword per 64 KB page; 0x20000 pages = 8 GB).
 pub const PAGES_MEM: usize = 0x100000;
 // Every instruction that loads UI_SIZE (+0 or +4) through a rip-relative operand, with its bytes.
@@ -523,6 +545,11 @@ fn hud_k(o: &Options) -> Option<f64> {
     let k = (ui_scale(rx, ry) / o.hud_scale.unwrap_or(1.0)).min(16384.0 / rx.max(ry) as f64);
     if (k - 1.0).abs() > 1e-3 {
         return Some(k);
+    }
+    // At the heap limit even the usual 1% pause-map adjustment would
+    // overflow. Keep the scaled UI path active with a 1:1 plane instead.
+    if o.hosted && o.hud_scale.is_some() && rx as f64 * ry as f64 * 1.01 * 1.01 > 14_400_000.0 {
+        return Some(1.0);
     }
     // VI-Ultrawide b97f616: the scaled UI path also aligns the pause map ring off 16:9.
     (rx * 9 != ry * 16).then_some(1.01)
@@ -570,7 +597,7 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     let (tids, gs, off) = (at, at + 0x20, at + 0x28);
     let r = |v: f64| v.round() as u32;
     let mut a = Asm { at, c: vec![0; 0x20], labels: vec![], fix: vec![] };
-    a.d(r(w as f64 * k)).d(r(h as f64 * k)).c.resize(0x80, 0);
+    a.d(r(w as f64 * k)).d(r(h as f64 * k)).c.resize(HUD_CODE, 0);
     // chk: ZF = the current thread is in a hud/minimap update. Keeps every register but the flags.
     a.l("chk").b("50").b("658b042548000000"); // push rax; mov eax, gs:[0x48] (thread id)
     for i in 0..8 { a.b("3b05").to(tids + 4 * i).j("0f84", "chk_y"); }
@@ -965,7 +992,28 @@ fn is_game_image(id: (u32, u32), read: Read) -> bool {
 /// The version in the game folder's MicrosoftGame.Config (VICTORY_GAME_DIR, else victory.toml's game_dir).
 fn config_version() -> Option<String> {
     let dir = std::env::var_os("VICTORY_GAME_DIR").map(PathBuf::from).or_else(|| Some(game_exe()?.parent()?.to_path_buf()))?;
-    identity_version(&std::fs::read_to_string(dir.join("MicrosoftGame.Config")).ok()?)
+    let mut fallback = None;
+    let exact = dir.join("MicrosoftGame.Config");
+    let manifest = if exact.is_file() {
+        Some(exact)
+    } else {
+        let mut primary = None;
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let path = entry.path();
+            if !path.is_file() { continue; }
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.eq_ignore_ascii_case("microsoftgame.config") {
+                primary = Some(path);
+                break;
+            }
+            if fallback.is_none() && text.eq_ignore_ascii_case("microsoftgame.config.txt") {
+                fallback = Some(path);
+            }
+        }
+        primary.or(fallback)
+    }?;
+    identity_version(&std::fs::read_to_string(manifest).ok()?)
 }
 
 fn identity_version(t: &str) -> Option<String> {
@@ -1282,10 +1330,13 @@ mod tests {
         for block in [base - 0x10000, base - 0x4000 * 0x10000, base + super::BUILDS[0].1 as usize + 0x3000] {
             let at = block.wrapping_sub(base);
             let (code, sites) = super::hud_stubs(w, h, k, at);
+            assert!(code.len() <= super::HUD_MEM);
+            assert!(code[0x28..super::HUD_CODE].iter().all(|&b| b == 0));
+            assert_eq!(code[super::HUD_CODE], 0x50); // first push in chk
             let mut stubs = 0;
             for (site, old, new) in sites.iter().filter(|s| super::HUD_SITES.iter().any(|h| h.0 == s.0)) {
                 let stub = dest(*site, new, 1);
-                assert!((block..block + code.len()).contains(&stub), "{site:#x} jumps to {stub:#x}");
+                assert!((block + super::HUD_CODE..block + code.len()).contains(&stub), "{site:#x} jumps to {stub:#x}");
                 // Each stub ends with the game's own load, then the jump back past it.
                 let back = (stub - block..code.len().saturating_sub(4)).find(|&i| code[i] == 0xe9 && dest(at, &code, i + 1) == base + site + old.len());
                 assert!(back.is_some(), "{site:#x} never returns");

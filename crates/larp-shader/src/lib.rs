@@ -17,6 +17,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -80,6 +81,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/metal_color.rs"),
         include_str!("emit/bitcode/opt/metal_interpolation.rs"),
+        include_str!("emit/bitcode/opt/metal_material.rs"),
         include_str!("emit/bitcode/opt/metal_masks.rs"),
         include_str!("emit/bitcode/opt/metal_pages.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
@@ -126,6 +128,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
+        include_str!("wide_tiles.rs"),
     ]
 }
 

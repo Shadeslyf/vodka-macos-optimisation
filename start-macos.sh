@@ -8,7 +8,7 @@ usage() {
 VODKA for Apple silicon
   ./start-macos.sh                         Set up and play using the default runtime
   ./start-macos.sh --play                  CrossArch + ARM64EC host, 1080p, full prewarm
-  ./start-macos.sh --play --series-x       Native 1080p, hardware RT, 30 FPS cap, no frame generation
+  ./start-macos.sh --play --series-x       Native 1080p, hardware RT, uncapped, no frame generation
   ./start-macos.sh --play --series-x --1440p    Native 2304x1440 (16:10), hardware RT
   ./start-macos.sh --benchmark --record drive    Record a 36-second drive from a save copy
   ./start-macos.sh --benchmark             Replay your saved benchmark automatically
@@ -30,20 +30,35 @@ Setup asks before installing missing tools or downloading MetalSharp Wine
 and LLVM-MinGW. Keep Terminal open through shader preparation.
 
 CrossArch play options
-  --play [--series-x] [--4k | --selective | --no-vsync] [--no-arm64ec]
-  --play --series-x [--1440p] [--framegen]
+  --play [--series-x | --series-s] [--selective] [--no-arm64ec]
+  --play [--output auto|720p|1080p|qhd|4k|WIDTHxHEIGHT] [--render-scale native|0.33..1]
+      auto fits the main display within the 14.4 million pixel budget.
+      auto and WIDTHxHEIGHT render natively at the selected output size.
+      Named sizes render at 720p, or natively with --series-x. --render-scale is a
+      ratio of the output size and overrides either default.
+  --play [--fps uncapped|0|1..1000] [--vsync | --no-vsync] [--borderless]
+      Uncapped by default. Use --vsync to sync to the display independently.
+  --play --series-s [--ram-profile auto|16|24|full] [--draw-distance 70|80|90|100]
+                                           720p to 1080p by default, hardware RT, no frame generation
+  --play --4k                              Series S, 720p to 3840x2160 (16:9)
+  --play --low-memory                      Series S, 8 GiB card budget, no frame generation
+  --play --no-framegen                     Turn off Series S frame generation
+  --play --qhd                             Series S, 720p to 2560x1440 (16:9)
+  --play --series-x [--1440p] [--framegen | --mvfg]
+      --mvfg uses motion-vector frame generation at 2x during story play.
   --play --fsr4 MODE [--fsr4-src PATH]     Optional upscaler, see README.md
   --play --check | --play --probe
 Benchmark options
   --benchmark [--name NAME] [--record drive|run [--seconds 10-600]]
   --benchmark --rush-hour [--name NAME] [--1440p] [--framegen]
-  --benchmark --rush-hour --series-s [--name NAME]
+  --benchmark --rush-hour --series-s [--ram-profile auto|16|24|full] [--draw-distance 70|80|90|100] [--name NAME]
       Series S, 720p to 1080p, hardware RT, uncapped, no generated frames
   Benchmarks default to Series X, native 1080p, hardware RT and a private save.
   Rush Hour copies the current save or a named recording's starting save.
   --1440p selects 2304x1440 (16:10). --framegen requests MetalFX 2x.
   With --benchmark --rush-hour --framegen, add --no-vsync for refresh pacing.
-  The cap stays at 30 game frames per second with either option.
+  The Series X benchmark cap stays at 30 game frames per second with either option.
+  Benchmarks do not accept --output, --render-scale or --fps.
 For custom graphics and runtime comparisons see README.md.
 HELP
 }
@@ -85,6 +100,11 @@ check_running() {
         exit 1
     fi
 }
+# Match setup.py's launch parsers so mistakes stop before setup or downloads.
+whole_number() {
+    case "$1" in ''|0*|*[!0-9]*|??????*) return 1 ;; esac
+    [ "$1" -le "$2" ]
+}
 if [ "${1:-}" = --setup-audio ]; then
     shift
     cd "$root"
@@ -98,6 +118,13 @@ if [ "${1:-}" = --benchmark ]; then
         echo "The CrossArch benchmark requires macOS 27 or later." >&2
         exit 1
     fi
+    for arg in "$@"; do
+        case "$arg" in
+            --output|--output=*|--render-scale|--render-scale=*|--fps|--fps=*)
+                echo "Benchmarks use a fixed size, render scale and cap. Omit ${arg%%=*}." >&2
+                exit 2 ;;
+        esac
+    done
     check_running
     for arg in "$@"; do
         if [ "$arg" = --series-s ]; then
@@ -118,18 +145,89 @@ if [ "${1:-}" = --play ]; then
         exit 1
     fi
     output=1080p
-    sync=--vsync
+    sized=
+    scale=
+    sync=
+    vsync=
     mode=--play
+    fps=
+    borderless=
+    low_memory=
+    no_framegen=
     option=
     native=
     series=
+    series_s=
+    ram_profile=
+    draw_distance=
     wide=
     framegen=
     while [ "$#" -gt 0 ]; do
         case "$1" in
+            --low-memory) low_memory=--low-memory; shift; continue ;;
+            --no-framegen) no_framegen=--no-framegen; shift; continue ;;
             --series-x) series=--series-x; shift; continue ;;
+            --series-s) series_s=--series-s; shift; continue ;;
+            --vsync|--no-vsync) vsync=$1; shift; continue ;;
+            --output)
+                [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+                valid=
+                case "$2" in
+                    auto|720p|1080p|qhd|4k) valid=1 ;;
+                    *x*) if whole_number "${2%%x*}" 7680 && whole_number "${2#*x}" 4320 &&
+                            [ "${2%%x*}" -ge 640 ] && [ "${2#*x}" -ge 360 ]; then
+                            width=${2%%x*}
+                            height=${2#*x}
+                            if [ "$((width * height))" -le 14400000 ]; then valid=1; fi
+                        fi ;;
+                esac
+                if [ -z "$valid" ]; then
+                    echo "Use --output auto, 720p, 1080p, qhd, 4k or WIDTHxHEIGHT (640–7680 wide, 360–4320 high, up to 14.4 million pixels)." >&2
+                    exit 2
+                fi
+                sized=$2
+                shift 2
+                continue ;;
+            --render-scale)
+                [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+                valid=
+                case "$2" in
+                    native|1|1.0) valid=1 ;;
+                    0.*) case "${2#0.}" in
+                        ''|*[!0-9]*|[0-2]*|3|3[0-2]*) : ;;
+                        *) valid=1 ;;
+                    esac ;;
+                esac
+                if [ -z "$valid" ]; then
+                    echo "Use --render-scale native or a ratio from 0.33 to 1." >&2
+                    exit 2
+                fi
+                scale=$2
+                shift 2
+                continue ;;
+            --draw-distance)
+                [ "$#" -ge 2 ] || { echo "Missing value for --draw-distance" >&2; exit 2; }
+                case "$2" in
+                    70|80|90|100) draw_distance=$2 ;;
+                    *) echo "Use --draw-distance 70, 80, 90 or 100." >&2; exit 2 ;;
+                esac
+                shift 2
+                continue ;;
+            --ram-profile)
+                [ "$#" -ge 2 ] || { echo "Missing value for --ram-profile" >&2; exit 2; }
+                case "$2" in
+                    auto|16|24|full) ram_profile=$2 ;;
+                    *) echo "Use --ram-profile auto, 16, 24 or full." >&2; exit 2 ;;
+                esac
+                shift 2
+                continue ;;
             --1440p) wide=--1440p; shift; continue ;;
-            --framegen) framegen=--framegen; shift; continue ;;
+            --framegen|--mvfg)
+                if [ -n "$framegen" ] && [ "$framegen" != "$1" ]; then
+                    echo "Choose either --framegen or --mvfg." >&2
+                    exit 2
+                fi
+                framegen=$1; shift; continue ;;
             --arm64ec|--no-arm64ec)
                 if [ -n "$native" ]; then echo "Choose one ARM64EC option." >&2; exit 2; fi
                 native=$1
@@ -147,31 +245,65 @@ if [ "${1:-}" = --play ]; then
                 fi
                 shift 2
                 continue ;;
+            --fps)
+                [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+                if [ "$2" = uncapped ] || [ "$2" = 0 ]; then
+                    fps=0
+                elif whole_number "$2" 1000; then
+                    fps=$2
+                else
+                    echo "Use --fps uncapped, 0 or a whole number from 1 to 1000." >&2
+                    exit 2
+                fi
+                shift 2
+                continue ;;
+            --borderless)
+                borderless=--borderless
+                shift
+                continue ;;
         esac
-        if [ -n "$option" ]; then echo "Choose one of --4k, --selective, --no-vsync, --check or --probe." >&2; exit 2; fi
+        if [ -n "$option" ]; then echo "Choose one of --4k, --qhd, --selective, --check or --probe." >&2; exit 2; fi
         option=$1
         case "$option" in
             --4k) output=4k ;;
+            --qhd) output=qhd ;;
             --selective) : ;;
-            --no-vsync) sync= ;;
             --check|--probe) mode="$option" ;;
             *) echo "Unknown play option $option. Run ./start-macos.sh --help." >&2; exit 2 ;;
         esac
         shift
     done
+    if [ -n "$ram_profile$draw_distance" ] && [ -z "$series_s" ]; then
+        echo "Use --play --series-s with --ram-profile or --draw-distance." >&2
+        exit 2
+    fi
+    # The --4k and --qhd shortcuts belong to the default Series S preset.
+    if [ -n "$series_s" ] && { [ "$mode" != --play ] || [ "$output" != 1080p ] ||
+        [ -n "$series$wide$framegen$low_memory" ] || [ "$native" = --no-arm64ec ]; }; then
+        echo "Use --play --series-s with ARM64EC. Choose a size with --output. Omit --4k, --qhd, --low-memory and Series X options." >&2
+        exit 2
+    fi
+    if [ -n "$low_memory$no_framegen" ] && { [ "$mode" != --play ] || [ -n "$series" ]; }; then
+        echo "--low-memory and --no-framegen require Series S play." >&2
+        exit 2
+    fi
+    if [ -n "$fps$borderless$sized$scale$vsync" ] && [ "$mode" != --play ]; then
+        echo "Omit --fps, --borderless, --output, --render-scale and VSync options for a check or probe." >&2
+        exit 2
+    fi
+    if [ -n "$sized" ] && { [ -n "$wide" ] || [ "$output" != 1080p ]; }; then
+        echo "Choose one of --output, --4k, --qhd or --1440p." >&2
+        exit 2
+    fi
     if [ -n "$wide$framegen" ] && [ -z "$series" ]; then
-        echo "--1440p and --framegen require --play --series-x or --benchmark --rush-hour." >&2
+        echo "Use --play --series-x for --1440p, --framegen or --mvfg." >&2
         exit 2
     fi
     if [ -n "$series" ]; then
         if [ "$mode" != --play ] || [ "$output" != 1080p ]; then
-            echo "Use --series-x with --play. Omit --4k, --check and --probe." >&2
+            echo "Use --series-x with --play. Choose a size with --output. Omit --4k, --qhd, --check and --probe." >&2
             exit 2
         fi
-        case "${VODKA_FSR4:-off}" in
-            off) : ;;
-            *) echo "Native Series X uses MetalFX at 1:1. Omit --fsr4 or specify --fsr4 off." >&2; exit 2 ;;
-        esac
     fi
     if [ "$mode" = --play ]; then
         if [ "$native" = --no-arm64ec ]; then native=; else native=--arm64ec; fi
@@ -179,26 +311,48 @@ if [ "${1:-}" = --play ]; then
         echo "The runtime check and probe do not load the game DLL. Omit $native." >&2
         exit 2
     fi
+    output=${sized:-$output}
+    if [ "$vsync" = --vsync ]; then sync=--vsync; fi
     set -- --compare-runtime crossarch --thread-qos --output "$output" ${sync:+"$sync"} "$mode" ${native:+"$native"} ${series:+"$series"}
     if [ -n "$wide" ]; then set -- "$@" "$wide"; fi
     if [ -n "$framegen" ]; then set -- "$@" "$framegen"; fi
     if [ "$mode" = --play ]; then
         check_running
+        rate=uncapped
+        if [ "${fps:-0}" != 0 ]; then rate="$fps FPS cap"; fi
+        case "$output" in
+            auto|*x*) render="native render" ;;
+            *) render="720p render" ;;
+        esac
+        if [ -n "$series" ]; then render="native render"; fi
+        if [ -n "$scale" ]; then render="render scale $scale"; fi
         if [ -n "$series" ]; then
-            size=1920x1080
+            size=$output
             frames="no generated frames"
             if [ -n "$wide" ]; then size=2304x1440; fi
-            if [ -n "$framegen" ]; then frames="MetalFX 2x requested"; fi
-            echo "Series X • CrossArch${native:+ + ARM64EC} • native $size • hardware RT • 30 FPS cap • $frames"
+            if [ "$framegen" = --framegen ]; then frames="MetalFX 2x requested"; fi
+            if [ "$framegen" = --mvfg ]; then frames="MVFG 2x requested"; fi
+            echo "Series X • CrossArch${native:+ + ARM64EC} • output $size • $render • hardware RT • $rate • $frames"
         else
-            echo "Series S • CrossArch${native:+ + ARM64EC} • Metal 4 • 720p to $output"
+            if [ -n "$series_s" ]; then
+                set -- "$@" --series-s
+                if [ -n "$draw_distance" ]; then set -- "$@" --draw-distance "$draw_distance"; fi
+                if [ -n "$ram_profile" ]; then set -- "$@" --ram-profile "$ram_profile"; fi
+            fi
+            echo "Series S • CrossArch${native:+ + ARM64EC} • Metal 4 • output $output • $render • $rate"
         fi
+        if [ -n "$scale" ]; then set -- "$@" --render-scale "$scale"; fi
+        if [ -n "$low_memory" ]; then set -- "$@" --low-memory; fi
+        if [ -n "$no_framegen" ]; then set -- "$@" --no-framegen; fi
+        if [ -n "$fps" ]; then set -- "$@" --fps "$fps"; fi
+        if [ -n "$borderless" ]; then set -- "$@" --borderless; fi
         history="${LARP_MACOS_HOME:-$HOME/.cache/vodka-macos}/cache/d3dmetal-4.0b3/pipelines"
-        if [ "$output" = 1080p ]; then
-            if [ "$option" != --selective ]; then set -- "$@" --prewarm; fi
-        elif [ -f "$history/drawn-pipelines.txt" ]; then
-            set -- "$@" --draw-history "$history"
-        fi
+        case "$output" in
+            4k|qhd)
+                if [ -f "$history/drawn-pipelines.txt" ]; then set -- "$@" --draw-history "$history"; fi ;;
+            *)
+                if [ "$option" != --selective ]; then set -- "$@" --prewarm; fi ;;
+        esac
         shift  # Drop --compare-runtime. Play owns setup and the launch lock.
         export LARP_ONE_QUEUE="${LARP_ONE_QUEUE:-1}"
         export LARP_MACOS_BARRIER_LOOKAHEAD="${LARP_MACOS_BARRIER_LOOKAHEAD:-1}"
