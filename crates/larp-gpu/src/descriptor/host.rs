@@ -2411,7 +2411,7 @@ impl HostHeap {
 
     /// Install the new hold before publishing the slot. A running submission
     /// may still read the displaced resource, so the caller must retire it.
-    fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+    fn replace_kept(&self, index: u32, resource: Option<KeptResource>) -> Option<KeptResource> {
         let (old, old_pin) = self.replace_kept_pinned(index, resource, None);
         if let Some(pin) = old_pin {
             crate::host::retire(pin);
@@ -2451,12 +2451,10 @@ impl HostHeap {
             self.mark_kept_dynamic(index, true);
             // As in `keep`.
             if let Some(old) = old {
-            if let Some(old) = old {
                 old.retire();
             }
             if let Some(pin) = old_pin {
                 crate::host::retire(pin);
-            }
             }
         }
     }
@@ -3352,12 +3350,10 @@ impl HostHeap {
             // the retirement queue nor a final COM release blocks this stripe.
             drop(made);
             if let Some(old) = displaced {
-            if let Some(old) = displaced {
                 old.retire();
             }
             if let Some(pin) = displaced_pin {
                 crate::host::retire(pin);
-            }
             }
             remade = true;
             if publication.is_err() && by == By::HeapPass {

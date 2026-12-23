@@ -2910,29 +2910,18 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
-<<<<<<< HEAD
-        shadow.slab = slab;
-        if shadow.slab.is_none() {
+        if shadow.slab.is_none() && shadow.direct_slab.is_none() {
             shadow.mem_guard = crate::hostmem::guard_bytes(
                 crate::hostmem::Pool::Copies,
                 crate::hostmem::Place::Card,
-                size,
+                shadow.copy_width(),
             );
         }
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
-        OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
-        if size <= (1 << 20) {
-            OWNED_SMALL_LIVE[0].fetch_add(1, Ordering::Relaxed);
-            OWNED_SMALL_LIVE[1].fetch_add(size, Ordering::Relaxed);
-        }
-=======
         shadow.taken = taken;
         shadow.readback = readback;
         let width = shadow.copy_width();
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(width, Ordering::Relaxed);
->>>>>>> origin/main
         if window {
             OWNED_LIVE[2].fetch_add(1, Ordering::Relaxed);
         }
@@ -3174,7 +3163,7 @@ impl Shadow {
             shadow.mem_guard = crate::hostmem::guard_bytes(
                 crate::hostmem::Pool::Copies,
                 crate::hostmem::Place::Card,
-                size,
+                shadow.copy_width(),
             );
         }
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);

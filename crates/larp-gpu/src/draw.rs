@@ -5332,7 +5332,7 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
-    Some(Constants::At(buffer.to_owned(), offset, None))
+    Some(Constants::At(buffer.to_owned(), offset, None, None))
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -5484,7 +5484,7 @@ fn table_constants(
                 );
             }
         }
-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at, None))
+        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at, None, None))
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
@@ -5511,7 +5511,7 @@ fn table_constants(
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Ok(Some(Constants::At(buffer.to_owned(), offset, None)))
+    Ok(Some(Constants::At(buffer.to_owned(), offset, None, None)))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -14814,9 +14814,12 @@ impl State {
                     }
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
-                Ok(Some(Constants::At(buffer, offset, lease))) => {
+                Ok(Some(Constants::At(buffer, offset, pin, lease))) => {
                     let len = u64::from(size).next_multiple_of(256);
                     let (index, made) = self.table_raw_at(heap_key, host, &buffer, lease.as_ref(), offset, len, false)?;
+                    if let Some(pin) = pin {
+                        host.keep_pin(index, Some(std::sync::Arc::new(pin)));
+                    }
                     count(constant_kind);
                     if made {
                         count(constant_made_kind);

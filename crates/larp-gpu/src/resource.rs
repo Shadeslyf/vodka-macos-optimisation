@@ -3614,7 +3614,6 @@ pub(crate) fn placed_host_texture_pinned(
     });
     crate::host::note_texture("placed texture", &texture);
     Some((texture, bytes, piece))
->>>>>>> origin/main
 }
 
 /// Textures the title placed in its own memory and views without a
